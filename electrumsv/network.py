@@ -1871,7 +1871,21 @@ class Network(TriggeredCallbacks):
         # first having it's data. So after fetching transactions, it becomes necessary to fetch
         # proofs again, and loop at least twice. So this loop only blocks if it knows for sure
         # there are no outstanding needs for either transaction data or proof.
+        cache = wallet.get_transaction_cache()
+        stored_rewards = cache.stored_reward_hashes()
         while True:
+            if stored_rewards:
+                deferred = []
+                for batch in chunks(stored_rewards, 200):
+                    session = await self._main_session()
+                    tip = wallet.get_chain_tip()
+                    if tip is None or tip.chain is not session.chain:
+                        deferred.extend(batch)
+                    else:
+                        deferred.extend(cache.recheck_reward_proofs(batch, tip))
+                    # Yield between batches when reopening a large mining wallet.
+                    await sleep(0)
+                stored_rewards = deferred
             # The set of transactions we know about, but lack the actual transaction data for.
             wanted_tx_map = wallet.missing_transactions()
             # The set of transactions we have data for, but not proof for.

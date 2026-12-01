@@ -96,7 +96,7 @@ def wallet_on_chain(cache, tip=599, *, roots=None, tip_hash=b't' * 32):
                 roots[metadata.height] = _root_from_proof(tx_hash, proof.branch, proof.position)
     chain = SimpleNamespace(height=tip, header_at_height=lambda height: SimpleNamespace(
         height=height, hash=tip_hash if height == tip else bytes([height % 256]) * 32,
-        merkle_root=roots.get(height, bytes(32))))
+        timestamp=123, merkle_root=roots.get(height, bytes(32))))
     view = ChainTip(chain, tip, tip_hash)
     wallet = SimpleNamespace(_transaction_cache=cache, get_local_height=lambda: tip,
         get_chain_tip=lambda: view)
@@ -350,3 +350,116 @@ def test_online_selection_uses_network_chain_not_global_longest(monkeypatch):
     tip = Wallet.get_chain_tip(SimpleNamespace(_network=network))
     assert (tip.chain, tip.height, tip.block_hash) == (selected, 599, b's' * 32)
     headers.longest_chain.assert_not_called()
+
+
+def test_reopened_wallet_requests_replacement_for_same_height_reward(reward_cache):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from electrumsv.network import Network, _root_from_proof
+
+    _, store, reward = reward_cache
+    tx_hash = reward.hash()
+    new_proof = TxProof(0, [b'n' * 32])
+    root = _root_from_proof(tx_hash, new_proof.branch, new_proof.position)
+    cache = TransactionCache(store)
+    wallet = wallet_on_chain(cache, roots={500: root})
+    assert wallet.get_coinbase_status(tx_hash) == CoinbaseStatus.UNVERIFIED
+    chain = wallet.get_chain_tip().chain
+    session = SimpleNamespace(chain=chain, logger=Mock(),
+        headers_at_heights=AsyncMock(return_value={500: chain.header_at_height(500)}),
+        request_proof=AsyncMock(return_value={'pos': 0, 'merkle': [new_proof.branch[0].hex()]}))
+    network = SimpleNamespace(_main_session=AsyncMock(return_value=session), chain=lambda: chain)
+    network._request_proofs = lambda w, candidates: Network._request_proofs(network, w, candidates)
+    wallet.get_transaction_cache = lambda: cache
+    wallet.missing_transactions = lambda: []
+    wallet.unverified_transactions = lambda: Wallet.unverified_transactions(wallet)
+    wallet.get_accounts = lambda: []
+    wallet._logger = Mock()
+    wallet._stopped = False
+    wallet._accounts = {}
+    wallet.get_tx_height = lambda tx_hash: Wallet.get_tx_height(wallet, tx_hash)
+    wallet.trigger_callback = Mock()
+    wallet.add_transaction_proof = lambda *args: Wallet.add_transaction_proof(wallet, *args)
+    # Stop the real monitor once it has drained its work and is waiting for new history.
+    wallet.txs_changed_event = SimpleNamespace(wait=AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(Network._monitor_txs(network, wallet))
+    session.request_proof.assert_awaited_once()
+    assert session.request_proof.await_args.args[1] == 500
+    assert wallet.get_coinbase_status(tx_hash) == CoinbaseStatus.MATURE
+    assert wallet.trigger_callback.call_args.args == ('verified', tx_hash, 500, 100, 123)
+    flush(store)
+    reopened = TransactionCache(store)
+    assert reopened.get_proof(tx_hash) == new_proof
+    assert wallet_on_chain(reopened, roots={500: root}).get_coinbase_status(tx_hash) == CoinbaseStatus.MATURE
+
+
+@pytest.mark.parametrize('cause', ['missing_header', 'short_tip', 'changed_tip'])
+def test_reward_proof_recheck_defers_until_selected_header_available(reward_cache, cause):
+    from bitcoinx import MissingHeader
+    cache, store, reward = reward_cache
+    tx_hash = reward.hash()
+    original_proof = cache.get_proof(tx_hash)
+    tip = wallet_on_chain(cache).get_chain_tip()
+    original_header_at_height = tip.chain.header_at_height
+    if cause == 'short_tip':
+        tip = ChainTip(tip.chain, 499, original_header_at_height(499).hash)
+    elif cause == 'changed_tip':
+        tip = ChainTip(tip.chain, tip.height, b'z' * 32)
+    else:
+        def header_at_height(height):
+            if height == 500:
+                raise MissingHeader()
+            return original_header_at_height(height)
+        tip.chain.header_at_height = header_at_height
+    deferred = cache.recheck_reward_proofs(cache.stored_reward_hashes(), tip)
+    assert deferred == [tx_hash]
+    assert cache.get_proof(tx_hash) == original_proof
+    assert cache.get_unverified_entries(599) == []
+    assert cache.recheck_reward_proofs(deferred, wallet_on_chain(cache).get_chain_tip()) == []
+    flush(store)
+    assert TransactionCache(store).get_proof(tx_hash) == original_proof
+
+
+@pytest.mark.parametrize('stored_bytes', [None, b'\x01\x00\x01'])
+def test_unusable_stored_reward_proof_is_repaired_persistently(reward_cache, stored_bytes):
+    _, store, reward = reward_cache
+    tx_hash = reward.hash()
+    with SynchronousWriter() as writer:
+        store._db_context.queue_write(lambda db: db.execute(
+            'UPDATE Transactions SET proof_data=? WHERE tx_hash=?', (stored_bytes, tx_hash)),
+            writer.get_callback())
+        assert writer.succeeded()
+    cache = TransactionCache(store)
+    assert cache.get_flags(tx_hash) & TxFlags.HasProofData
+    assert not cache.get_unverified_entries(599)
+    tip = wallet_on_chain(cache).get_chain_tip()
+    assert cache.recheck_reward_proofs(cache.stored_reward_hashes(), tip) == []
+    flush(store)
+    reloaded = TransactionCache(store)
+    assert reloaded.get_metadata(tx_hash).height == 500
+    assert reloaded.get_metadata(tx_hash).position is None
+    assert not reloaded.get_flags(tx_hash) & (TxFlags.HasProofData | TxFlags.StateSettled)
+    assert [h for h, _ in reloaded.get_unverified_entries(599)] == [tx_hash]
+
+
+def test_replacement_settlement_does_not_reload_pending_metadata(reward_cache):
+    _, store, reward = reward_cache
+    tx_hash = reward.hash()
+    cache = TransactionCache(store, txdata_cache_size=0)
+    tip = wallet_on_chain(cache, roots={500: bytes(32)}).get_chain_tip()
+    cache.recheck_reward_proofs(cache.stored_reward_hashes(), tip)
+    flush(store)
+    # Hold the disk writer behind the old (cleared) row until we inspect the new in-memory state.
+    resume = threading.Event()
+    store._db_context.queue_write(lambda db: resume.wait(5))
+    try:
+        assert cache.settle_verified(tx_hash, 500, 0, TxProof(0, []))
+        assert cache.get_metadata(tx_hash).position == 0
+        assert cache.get_flags(tx_hash) & TxFlags.StateSettled
+        assert cache.get_proof(tx_hash) == TxProof(0, [])
+    finally:
+        resume.set()
+    flush(store)
+    reloaded = TransactionCache(store)
+    assert reloaded.get_proof(tx_hash) == TxProof(0, [])

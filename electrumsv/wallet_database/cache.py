@@ -9,13 +9,14 @@ import time
 from itertools import islice
 from typing import cast, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from bitcoinx import double_sha256, hash_to_hex_str
+from bitcoinx import double_sha256, hash_to_hex_str, PackingError
 
+from ..chain_support import ChainTip
 from ..constants import TxFlags, MAXIMUM_TXDATA_CACHE_SIZE_MB
 from ..logs import logs
 from ..transaction import Transaction
-from .tables import (CompletionCallbackType, InvalidDataError, MAGIC_UNTOUCHED_BYTEDATA,
-    MissingRowError, TransactionTable, TxData, TxProof, TransactionRow)
+from .tables import (CompletionCallbackType, DataPackingError, InvalidDataError,
+    MAGIC_UNTOUCHED_BYTEDATA, MissingRowError, TransactionTable, TxData, TxProof, TransactionRow)
 from ..util.cache import LRUCache
 
 
@@ -267,8 +268,9 @@ class TransactionCache:
             completion_callback: Optional[CompletionCallbackType]=None) -> None:
         with self._lock:
             date_updated = self._store._get_current_timestamp()
-            entry = self._get_entry(tx_hash)
-            assert entry is not None
+            # The new settlement may still be queued for disk. A transaction-data cache
+            # miss must not reload the old height/position/flags over the in-memory state.
+            entry = self._cache[tx_hash]
             metadata = entry.metadata
             self._proof_cache[tx_hash] = proof
             entry.flags |= TxFlags.HasProofData
@@ -297,7 +299,13 @@ class TransactionCache:
             return None
         if tx_hash in self._proof_cache:
             return self._proof_cache[tx_hash]
-        rows = self._store.read_proof([tx_hash])
+        try:
+            rows = self._store.read_proof([tx_hash])
+        except (DataPackingError, PackingError) as error:
+            self._logger.warning("Cannot decode stored proof for %s: %s", hash_to_hex_str(tx_hash),
+                error)
+            self._proof_cache[tx_hash] = None
+            return None
 
         if not rows:
             return None
@@ -585,6 +593,43 @@ class TransactionCache:
                 TxFlags.HasHeight | TxFlags.HasPosition | TxFlags.StateSettled)])
             self.update_proof(tx_hash, proof)
             return True
+
+    def stored_reward_hashes(self) -> List[bytes]:
+        flags = TxFlags.HasHeight | TxFlags.HasByteData | TxFlags.HasProofData
+        return [tx_hash for tx_hash, metadata in self.get_metadatas(flags, flags)
+            if metadata.height is not None and metadata.height > 0 and metadata.position in (0, None)]
+
+    def recheck_reward_proofs(self, tx_hashes: Sequence[bytes], tip: ChainTip) -> List[bytes]:
+        """Keep the reported height for a new proof. Defer checks lacking a selected header."""
+        deferred = []
+        updates = []
+        with self._lock:
+            for tx_hash in tx_hashes:
+                entry = self._cache.get(tx_hash)
+                if entry is None or not entry.flags & TxFlags.HasProofData:
+                    continue
+                metadata = entry.metadata
+                if metadata.position is None:
+                    tx = self.get_transaction(tx_hash)
+                    if tx is None or not tx.is_coinbase():
+                        continue
+                elif metadata.position != 0:
+                    continue
+                header = tip.header_at_height(metadata.height)
+                if header is None:
+                    deferred.append(tx_hash)
+                    continue
+                if tip.proof_matches(tx_hash, metadata.position, self._get_proof(tx_hash), header):
+                    continue
+                entry.flags &= ~(TxFlags.STATE_MASK | TxFlags.HasPosition | TxFlags.HasProofData)
+                entry.flags |= TxFlags.StateCleared
+                entry.metadata = metadata._replace(position=None,
+                    date_updated=self._store._get_current_timestamp())
+                self._proof_cache[tx_hash] = None
+                updates.append((tx_hash, entry.metadata, entry.flags))
+            if updates:
+                self._store.update_metadata(updates, clear_proof=True)
+        return deferred
 
     def invalidate_coinbase(self, tx_hash: bytes, completion_callback=None) -> bool:
         """Retain a removed reward for audit/reconfirmation, but revoke its old block proof."""

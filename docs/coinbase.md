@@ -39,6 +39,13 @@ bitcoinx `Chain.tip()` method and writes display-order hash text consistently. L
 hash storage is accepted only if it resolves to a known header at the saved height. Missing
 proofs are requested again even if an old block position remains in the database.
 
+On opening an online wallet, the synchronization worker checks stored reward proofs against the
+selected chain. A change of Merkle root at the same reported height can require a new branch
+even when the script history has not changed. If the proof no longer verifies, the worker clears
+the old proof, position and settled state together while retaining the reported height for the
+next Merkle request. A shorter tip or unavailable historical header defers this decision. Checks
+run in batches and completed rows leave the startup worklist.
+
 Transaction and output records are retained for inspection/reconfirmation. Known unsettled
 descendants of an invalidated or immature reward cannot supply spendable outputs. Invalidated
 reward/descendant deltas do not inflate the history running balance. History labels a reward
