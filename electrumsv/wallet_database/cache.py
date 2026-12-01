@@ -545,13 +545,14 @@ class TransactionCache:
         entries = self.get_metadatas(flags=TxFlags.Unset, mask=TxFlags.HasByteData)
         return [ t[0] for t in entries ]
 
-    def get_unverified_entries(self, watermark_height: int) \
-            -> List[Tuple[bytes, TransactionCacheEntry]]:
+    def get_unverified_entries(self, watermark_height: int,
+            attempted: Optional[Dict[bytes, int]]=None) -> List[Tuple[bytes, TransactionCacheEntry]]:
         results = self.get_metadatas(
             flags=TxFlags.HasByteData | TxFlags.HasHeight,
             mask=TxFlags.HasByteData | TxFlags.HasProofData | TxFlags.HasHeight)
         eligible = ((tx_hash, self._cache[tx_hash]) for tx_hash, metadata in results
-            if 0 < cast(int, metadata.height) <= watermark_height)
+            if 0 < cast(int, metadata.height) <= watermark_height and
+            (attempted is None or attempted.get(tx_hash) != metadata.height))
         return list(islice(eligible, 200))
 
     def apply_reorg(self, reorg_height: int,

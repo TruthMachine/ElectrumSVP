@@ -1873,6 +1873,8 @@ class Network(TriggeredCallbacks):
         # there are no outstanding needs for either transaction data or proof.
         cache = wallet.get_transaction_cache()
         stored_rewards = cache.stored_reward_hashes()
+        attempted_proofs: Dict[bytes, int] = {}
+        proof_source = None
         while True:
             if stored_rewards:
                 deferred = []
@@ -1889,7 +1891,17 @@ class Network(TriggeredCallbacks):
             # The set of transactions we know about, but lack the actual transaction data for.
             wanted_tx_map = wallet.missing_transactions()
             # The set of transactions we have data for, but not proof for.
-            wanted_proof_map = wallet.unverified_transactions()
+            session = self.main_session()
+            source = (session, session.chain if session is not None else None)
+            if source != proof_source:
+                attempted_proofs.clear()
+                proof_source = source
+            wanted_proof_map = wallet.unverified_transactions(attempted_proofs)
+            if not wanted_proof_map and attempted_proofs:
+                # All eligible tx/height pairs had a turn. Retry any that remain unverified.
+                attempted_proofs.clear()
+                wanted_proof_map = wallet.unverified_transactions()
+            attempted_proofs.update(wanted_proof_map)
 
             coros = []
             if wanted_tx_map:

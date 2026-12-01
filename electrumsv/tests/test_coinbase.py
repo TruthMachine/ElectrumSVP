@@ -368,11 +368,12 @@ def test_reopened_wallet_requests_replacement_for_same_height_reward(reward_cach
     session = SimpleNamespace(chain=chain, logger=Mock(),
         headers_at_heights=AsyncMock(return_value={500: chain.header_at_height(500)}),
         request_proof=AsyncMock(return_value={'pos': 0, 'merkle': [new_proof.branch[0].hex()]}))
-    network = SimpleNamespace(_main_session=AsyncMock(return_value=session), chain=lambda: chain)
+    network = SimpleNamespace(main_session=lambda: session,
+        _main_session=AsyncMock(return_value=session), chain=lambda: chain)
     network._request_proofs = lambda w, candidates: Network._request_proofs(network, w, candidates)
     wallet.get_transaction_cache = lambda: cache
     wallet.missing_transactions = lambda: []
-    wallet.unverified_transactions = lambda: Wallet.unverified_transactions(wallet)
+    wallet.unverified_transactions = lambda *args: Wallet.unverified_transactions(wallet, *args)
     wallet.get_accounts = lambda: []
     wallet._logger = Mock()
     wallet._stopped = False
@@ -463,3 +464,57 @@ def test_replacement_settlement_does_not_reload_pending_metadata(reward_cache):
     flush(store)
     reloaded = TransactionCache(store)
     assert reloaded.get_proof(tx_hash) == TxProof(0, [])
+
+
+def test_proof_retries_do_not_block_later_rewards(reward_cache):
+    import asyncio
+    from collections import Counter
+    from functools import partial
+    from unittest.mock import AsyncMock
+    from electrumsv.network import Network, _root_from_proof
+
+    cache, _, template = reward_cache
+    rows = []
+    roots = {}
+    for height in range(1, 202):
+        tx = Transaction(template.version, template.inputs, template.outputs, height)
+        roots[height] = tx.hash()
+        rows.append((tx.hash(), TxData(height=height), tx, TxFlags.StateCleared, None))
+    with SynchronousWriter() as writer:
+        cache.add(rows, completion_callback=writer.get_callback())
+        assert writer.succeeded()
+
+    existing = cache.get_proof(template.hash())
+    roots[500] = _root_from_proof(template.hash(), existing.branch, existing.position)
+    wallet = wallet_on_chain(cache, roots=roots)
+    chain = wallet.get_chain_tip().chain
+    requests = Counter()
+    async def request_proof(tx_id, height):
+        requests[height] += 1
+        if height <= 200 and requests[height] == 1:
+            return None
+        return {'pos': 0, 'merkle': []}
+
+    session = SimpleNamespace(chain=chain, logger=Mock(), request_proof=request_proof,
+        headers_at_heights=AsyncMock(side_effect=lambda heights:
+            {h: chain.header_at_height(h) for h in heights}))
+    network = SimpleNamespace(main_session=lambda: session,
+        _main_session=AsyncMock(return_value=session), chain=lambda: chain)
+    batches = []
+    async def request_batch(w, wanted):
+        batches.append(list(wanted.values()))
+        return await Network._request_proofs(network, w, wanted)
+    network._request_proofs = request_batch
+    wallet.get_transaction_cache = lambda: cache
+    wallet.missing_transactions = lambda: []
+    wallet.unverified_transactions = partial(Wallet.unverified_transactions, wallet)
+    wallet._logger = Mock()
+    wallet.add_transaction_proof = lambda tx_hash, h, timestamp, pos, proof_pos, branch: (
+        cache.settle_verified(tx_hash, h, pos, TxProof(proof_pos, branch)))
+    wallet.get_accounts = lambda: []
+    wallet.txs_changed_event = SimpleNamespace(wait=AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(Network._monitor_txs(network, wallet))
+    first = list(range(1, 201))
+    assert batches == [first, [201], first]
+    assert not wallet.unverified_transactions()

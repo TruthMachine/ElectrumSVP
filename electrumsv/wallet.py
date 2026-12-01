@@ -3056,9 +3056,9 @@ class Wallet(TriggeredCallbacks):
         '''Returns a set of tx_hashes.'''
         return self._transaction_cache.get_unsynced_hashes()
 
-    def unverified_transactions(self) -> Dict[bytes, int]:
+    def unverified_transactions(self, attempted: Optional[Dict[bytes, int]]=None) -> Dict[bytes, int]:
         '''Returns a map of tx_hash to tx_height.'''
-        results = self._transaction_cache.get_unverified_entries(self.get_local_height())
+        results = self._transaction_cache.get_unverified_entries(self.get_local_height(), attempted)
         self._logger.debug("unverified_transactions: %s", [hash_to_hex_str(r[0]) for r in results])
         return { t[0]: cast(int, t[1].metadata.height) for t in results }
 
