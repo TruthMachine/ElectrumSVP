@@ -9,8 +9,7 @@ transaction or error was supplied, so that historical root cause remains unprove
 Raw transaction parsing identifies a coinbase by its null outpoint. Wallet outputs retain
 `IS_COINBASE`, independently of output index: a miner's reward at output 2 is still coinbase;
 block position 0 is a separate fact. Existing indexing code already set this output flag; the
-new regression protects it. No database migration or retrospective user-database rewrite is
-performed here.
+new regression protects it. The existing database schema and output flags are preserved.
 
 Maturity is relative to the **selected chain tip**, not a stored confirmation counter.
 The wallet snapshots its chain, height and tip hash, then checks that the reward's merkle proof
@@ -52,6 +51,19 @@ reward/descendant deltas do not inflate the history running balance. History lab
 without a verified block explicitly; it is not shown as an ordinary mempool payment. Absence
 is not labelled proof of permanent orphaning: the reward can be proved on the current chain
 again, then must meet that height's maturity boundary.
+
+## Recovering historical proofs
+
+Each proof batch contains at most 200 transactions whose reported height is positive and
+within the local chain. The wallet gives remaining candidates a turn before retrying the
+same transaction at the same height. A session or chain change starts a new round.
+
+The network keeps the server's advertised height separately from the locally connected
+chain. When a wallet requests an unavailable height, the main session can fetch up to
+2,016 consecutive headers extending its selected chain. The usual proof-of-work and
+checkpoint checks apply. The proof worker processes transactions whose headers are already
+available and backs off when a batch cannot progress. A reward can enter the balance once
+its proof matches the header on the selected chain.
 
 ## Evidence and limits
 

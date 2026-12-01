@@ -435,8 +435,10 @@ class SVSession(RPCSession):
         self._handlers = {}
         self._network = network
         self._closed_event = app_state.async_.event()
+        self._header_backfill_lock = asyncio.Lock()
         # These attributes are intended to part of the external API
         self.chain = None
+        self.advertised_tip = None
         self.logger = logger
         self.server = server
         self.tip = None
@@ -763,7 +765,7 @@ class SVSession(RPCSession):
             logger.info(f'{count:,d} checkpoint headers needed')
             await self._request_chunk(start_height, count)
 
-    async def _request_chunk(self, height, count):
+    async def _request_chunk(self, height, count, *, selected_chain=None):
         """
         Request headers from server via blockchain.block.headers.
         Preserve behavior: if request crosses checkpoint, server may omit proof (cp_arg=0).
@@ -775,12 +777,22 @@ class SVSession(RPCSession):
         checkpoint_height = Net.CHECKPOINT['height']
 
         # if the request crosses or reaches checkpoint, ask server to omit proof (0)
-        cp_arg = 0 if (height + count) >= checkpoint_height else checkpoint_height
+        cp_arg = checkpoint_height if height + count - 1 < checkpoint_height else 0
 
+        advertised_tip = self.advertised_tip
+        selected_tip = self.tip if selected_chain is not None else None
         try:
             result = await self.send_request(method, (height, count, cp_arg))
+            if selected_chain is not None and (
+                    self._network.main_session() is not self or self.chain is not selected_chain
+                    or app_state.headers.longest_chain() is not selected_chain
+                    or self.tip != selected_tip or self.advertised_tip != advertised_tip
+                    or selected_chain.height != height - 1):
+                return height - 1
 
             rec_count = result['count']
+            if type(rec_count) is not int or not 0 <= rec_count <= count:
+                raise ValueError("invalid header count")
             last_height = height + rec_count - 1
 
             if rec_count == 0:
@@ -789,10 +801,29 @@ class SVSession(RPCSession):
             if count != rec_count:
                 self.logger.info(f'received just {rec_count:,d} headers')
 
-            raw_chunk = bytes.fromhex(result['hex'])
-
-            HEADER_SIZE = 80
-            assert len(raw_chunk) == HEADER_SIZE * rec_count
+            hex_chunk = result['hex']
+            if not isinstance(hex_chunk, str) or len(hex_chunk) != 2 * HEADER_SIZE * rec_count:
+                raise ValueError("invalid header data length")
+            raw_chunk = bytes.fromhex(hex_chunk)
+            if len(raw_chunk) != HEADER_SIZE * rec_count:
+                raise ValueError("invalid header data length")
+            if selected_chain is not None:
+                previous_hash = selected_chain.tip().hash
+                for offset in range(0, len(raw_chunk), HEADER_SIZE):
+                    raw = raw_chunk[offset:offset + HEADER_SIZE]
+                    if raw[4:36] != previous_hash:
+                        raise ValueError("headers do not extend the selected chain")
+                    previous_hash = double_sha256(raw)
+            if not cp_arg and last_height < checkpoint_height:
+                raise ValueError("short header reply does not reach the checkpoint")
+            if height <= checkpoint_height <= last_height:
+                offset = (checkpoint_height - height) * HEADER_SIZE
+                if raw_chunk[offset:offset + HEADER_SIZE] != Net.CHECKPOINT['raw_header']:
+                    raise ValueError("header does not match the network checkpoint")
+            if advertised_tip is not None and height <= advertised_tip.height <= last_height:
+                offset = (advertised_tip.height - height) * HEADER_SIZE
+                if raw_chunk[offset:offset + HEADER_SIZE] != advertised_tip.raw:
+                    raise ValueError("header does not match the advertised tip")
 
             # ----------------------------------------------------------
             # DEBUG: only log the chunks we care about
@@ -889,25 +920,25 @@ class SVSession(RPCSession):
 
             # send initial subscribe request
             result = await self.send_request('blockchain.headers.subscribe')
-            tip_json = result if isinstance(result, dict) else {
-                'hex': result['hex'],
-                'height': result['height']
-            }
-            tip_header = deserialized_header(bytes.fromhex(tip_json['hex']), tip_json['height'])
+            advertised = self._record_advertised_tip(result)
+            if self.headers.longest_chain().height < advertised.height:
+                try:
+                    await self._catch_up_to_tip_throttled(advertised)
+                except (RPCError, BatchError, TaskTimeout, DisconnectSessionError) as e:
+                    if isinstance(e, DisconnectSessionError) and e.blacklist:
+                        raise
+                    self.logger.warning("initial header catch-up incomplete: %s", e)
+            # This store persists a linear prefix. Never insert a peer's one-off
+            # subscription reply at an occupied height or attach it to an earlier parent.
+            chain = self.headers.longest_chain()
+            if (advertised.height <= chain.height and
+                    chain.header_at_height(advertised.height).hash != advertised.hash):
+                raise DisconnectSessionError("server tip differs from the local chain")
+            self.chain, self.tip = chain, chain.tip()
+            self._network.check_main_chain_event.set()
 
-            if self.headers.tip.height < tip_header.height:
-                await self._catch_up_to_tip_throttled(tip_header)
-                #await self._catch_up_to_tip(tip_header)
-
-            # --- NEW: push local tip to GUI immediately ---
-            if self.headers.tip.height > 0:
-                chain_tip = self.headers.tip
-                latest_header = chain_tip.header_at_height(chain_tip.height)
-                await self._on_new_tip({
-                    'hex': latest_header.raw.hex(),
-                    'height': latest_header.height
-                })
-
+        except DisconnectSessionError:
+            raise
         except Exception as e:
             self.logger.warning(f"Error during header subscription: {e}")
 
@@ -940,22 +971,30 @@ class SVSession(RPCSession):
 
 
 
-    async def _on_new_tip(self, json_tip):
-        """
-        Called when the server sends a new tip (or returns it from subscription).
-        Connects the new tip to the local chain, respecting checkpoint rules.
-        Updates self.tip and self.chain even if _connect_header returns None.
-        """
+    def _record_advertised_tip(self, json_tip):
+        """Keep the server's download hint separate from the connected chain tip."""
         try:
-            raw_header = json_tip['hex']  # may be hex string
+            raw_header = bytes.fromhex(json_tip['hex'])
             height = json_tip['height']
-            assert isinstance(height, int), "height must be an integer"
-        except Exception as e:
-            raise DisconnectSessionError(f"Error parsing tip: {e} {json_tip}")
+            if type(height) is not int or height < 0 or len(raw_header) != HEADER_SIZE:
+                raise ValueError('invalid header or height')
+            advertised_tip = deserialized_header(raw_header, height)
+        except (KeyError, TypeError, ValueError) as e:
+            raise DisconnectSessionError(f"Error parsing tip: {e}") from e
 
         cp_height = Net.CHECKPOINT['height']
         if height < cp_height:
             raise DisconnectSessionError(f"Server tip height {height:,d} below checkpoint")
+        known_chain, known_height = self.headers.lookup(advertised_tip.hash)
+        if known_chain is not None and known_height != height:
+            raise DisconnectSessionError("server reported a known header at the wrong height")
+        self.advertised_tip = advertised_tip
+        return advertised_tip
+
+    async def _on_new_tip(self, json_tip):
+        advertised_tip = self._record_advertised_tip(json_tip)
+        raw_header, height = advertised_tip.raw, advertised_tip.height
+
 
         # Reset tip and chain
         self.tip = None
@@ -983,10 +1022,7 @@ class SVSession(RPCSession):
         # Fallback: catch up from checkpoint
         self.logger.debug(f"Tip at height {height:,d} not connectable, starting catch-up")
         try:
-            tip_obj = deserialized_header(
-                bytes.fromhex(raw_header), height
-            )
-            await self._catch_up_to_tip_throttled(tip_obj)
+            await self._catch_up_to_tip_throttled(advertised_tip)
         except Exception as e:
             self.logger.warning(f"Catch-up to tip at height {height:,d} failed: {e}")
 
@@ -995,6 +1031,7 @@ class SVSession(RPCSession):
         if longest:
             self.tip = longest.tip()
             self.chain = longest
+            self._network.check_main_chain_event.set()
 
     async def _catch_up_to_tip_throttled(self, tip):
         '''Raises: DisconnectSessionError, BatchError, TaskTimeout'''
@@ -1083,6 +1120,8 @@ class SVSession(RPCSession):
                 new_tip,
             )
 
+            if last_height <= local_tip_height:
+                raise DisconnectSessionError('server returned no headers during catch-up')
             local_tip_height = last_height
 
         self.logger.warning(
@@ -1195,68 +1234,29 @@ class SVSession(RPCSession):
         return peers
 
     async def _request_headers_at_heights(self, heights):
-        """
-        Request arbitrary heights as a batch and try to connect them (lowest-first).
-        Returns greatest connected height (-1 if none).
-        If headers needed are <= checkpoint height, we expect proof fields in response and
-        validate via _check_header_proof().
-        """
-        headers_obj = app_state.headers
-        heights = sorted(set(heights))
-        cp_height = Net.CHECKPOINT['height']
-        method = 'blockchain.block.header'
-        good_height = -1
-
-        async def _request_header_batch(self, server, start_height, end_height):
-            # Request [start_height, end_height] inclusive and connect lowest-first.
-            # If a parent is missing, backfill from local_tip+1 to height-1, then retry once.
-            if end_height < start_height:
-                return -1
-
-            try:
-                batch = await server.request_headers(start_height, end_height)
-            except Exception as e:
-                self.logger.warning(f"Failed to request headers {start_height}-{end_height} from {server}: {repr(e)}")
-                return -1
-
-            good_height = -1
-            for idx, raw_header in enumerate(batch):
-                height = start_height + idx
-
-                result = await self._connect_header(raw_header, height)
-                if result is None:
-                    # Parent missing (or other transient issue). Backfill and retry once.
-                    try:
-                        local_tip = app_state.headers.longest_chain().height
-                    except Exception:
-                        local_tip = -1
-
-                    missing_from = max(local_tip + 1, start_height)
-                    if height - 1 >= missing_from:
-                        # fetch parents first
-                        await _request_header_batch(self, server, missing_from, height - 1)
-                        # retry current header
-                        result = await self._connect_header(raw_header, height)
-                        if result is None:
-                            continue  # still bad – skip and keep going
-                    else:
-                        continue  # nothing to backfill – skip
-
-                header, chain = result
-                good_height = height
-                try:
-                    self.logger.info(f"Connected header at height {height}: {header.hash.hex()}")
-                except Exception:
-                    self.logger.info(f"Connected header at height {height}")
-
-            return good_height
-
-
-
-
-
-
-
+        """Connect at most one chunk after the selected tip. Return whether it advanced."""
+        target = max(heights, default=-1)
+        async with self._header_backfill_lock:
+            chain, peer_tip = self.chain, self.advertised_tip
+            if chain is None or peer_tip is None or self._network.main_session() is not self:
+                return False
+            target = min(target, peer_tip.height)
+            if chain is not app_state.headers.longest_chain() or target <= chain.height:
+                return False
+            # BitcoinX stores a connected prefix. Download the ancestors of the requested
+            # height, even when the wallet only asked for a single distant header.
+            start = chain.height + 1
+            count = min(target - start + 1, 2016)
+            checkpoint_height = Net.CHECKPOINT['height']
+            if start < checkpoint_height:
+                # Anchor even a partial pre-checkpoint reply with its ElectrumX proof.
+                count = min(count, checkpoint_height - start)
+            if await self._request_chunk(start, count, selected_chain=chain) < start:
+                return False
+            self.tip = chain.tip()
+            self._network.check_main_chain_event.set()
+            self._network.trigger_callback('updated')
+            return True
 
     async def handle_request(self, request):
         if isinstance(request, Notification):
@@ -1315,24 +1315,17 @@ class SVSession(RPCSession):
         """
         Return dict {height: header_obj}. Request missing headers from server when needed.
         """
+        heights = set(heights)
+        try:
+            await self._request_headers_at_heights(heights)
+        except (RPCError, BatchError, TaskTimeout) as e:
+            self.logger.warning("could not fetch missing headers: %s", e)
+        chain = self.chain
         result = {}
-        missing = []
-        chain = self.chain or app_state.headers.longest_chain()
-
-        for h in set(heights):
-            try:
-                result[h] = chain.header_at_height(h)
-            except MissingHeader:
-                missing.append(h)
-
-        if missing:
-            await self._request_headers_at_heights(missing)
-            # refresh chain in case best chain switched
-            chain = app_state.headers.longest_chain()
-            for h in missing:
-                result[h] = chain.header_at_height(h)
-
-        self._network.trigger_callback('updated')
+        if chain is not None and self._network.main_session() is self:
+            for height in heights:
+                with suppress(MissingHeader):
+                    result[height] = chain.header_at_height(height)
         return result
 
     async def request_tx(self, tx_id: str):
@@ -1813,13 +1806,16 @@ class Network(TriggeredCallbacks):
         had_timeout = False
         session = await self._main_session()
         session.logger.debug(f'requesting {len(wanted_map)} proofs')
+        headers = await session.headers_at_heights(wanted_map.values())
+        verified = False
         async with TaskGroup() as group:
             tasks = {}
             for tx_hash, tx_height in wanted_map.items():
+                if tx_height not in headers:
+                    continue
                 tx_id = hash_to_hex_str(tx_hash)
                 tasks[await group.spawn(session.request_proof(tx_id, tx_height))] = (tx_hash,
                     tx_id)
-            headers = await session.headers_at_heights(wanted_map.values())
 
             while tasks:
                 task = await group.next_done()
@@ -1830,7 +1826,7 @@ class Network(TriggeredCallbacks):
                     branch = [hex_str_to_hash(item) for item in result['merkle']]
                     tx_pos = result['pos']
                     proven_root = _root_from_proof(tx_hash, branch, tx_pos)
-                    header = headers[wanted_map[tx_hash]]
+                    header = headers[tx_height]
                 except CancelledError:
                     had_timeout = True
                 except Exception as e:
@@ -1849,11 +1845,15 @@ class Network(TriggeredCallbacks):
                         logger.debug(f'received valid proof for {tx_id}')
                         wallet.add_transaction_proof(tx_hash, tx_height, header.timestamp, tx_pos,
                             tx_pos, branch)
+                        verified = True
                     else:
                         hhts = hash_to_hex_str
                         logger.error(f'invalid proof for tx {tx_id} in block '
                                      f'{hhts(header.hash)}; got {hhts(proven_root)} expected '
                                      f'{hhts(header.merkle_root)}')
+        if wanted_map and (not verified or len(headers) < len(set(wanted_map.values()))):
+            # Missing headers and unavailable proofs remain queued for the next attempt.
+            await sleep(5)
         return had_timeout
 
     async def _monitor_on_status(self, group):
@@ -2081,8 +2081,8 @@ class Network(TriggeredCallbacks):
 
     def get_server_height(self) -> int:
         main_session = self.main_session()
-        if main_session and main_session.tip:
-            return main_session.tip.height
+        if main_session and main_session.advertised_tip is not None:
+            return main_session.advertised_tip.height
         return 0
 
     def backfill_headers_at_heights(self, heights: List[int]) -> None:
@@ -2091,8 +2091,13 @@ class Network(TriggeredCallbacks):
     async def _backfill_headers_at_heights(self, heights: List[int]) -> None:
         main_session = self.main_session()
         if main_session:
-            await main_session._request_headers_at_heights(heights)
-            self.trigger_callback('on_header_backfill')
+            try:
+                advanced = await main_session._request_headers_at_heights(heights)
+            except (RPCError, BatchError, DisconnectSessionError, TaskTimeout) as e:
+                logger.warning('could not backfill wallet headers: %s', e)
+                return
+            if advanced:
+                self.trigger_callback('on_header_backfill')
 
     def set_server(self, server, auto_connect) -> None:
         config = app_state.config
