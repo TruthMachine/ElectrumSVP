@@ -6,6 +6,7 @@ there will be no reads or
 
 import threading
 import time
+from itertools import islice
 from typing import cast, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from bitcoinx import double_sha256, hash_to_hex_str
@@ -541,10 +542,9 @@ class TransactionCache:
         results = self.get_metadatas(
             flags=TxFlags.HasByteData | TxFlags.HasHeight,
             mask=TxFlags.HasByteData | TxFlags.HasProofData | TxFlags.HasHeight)
-        if len(results) > 200:
-            results = results[:200]
-        return [ (tx_hash, self._cache[tx_hash]) for (tx_hash, metadata) in results
-            if 0 < cast(int, metadata.height) <= watermark_height ]
+        eligible = ((tx_hash, self._cache[tx_hash]) for tx_hash, metadata in results
+            if 0 < cast(int, metadata.height) <= watermark_height)
+        return list(islice(eligible, 200))
 
     def apply_reorg(self, reorg_height: int,
             completion_callback: Optional[CompletionCallbackType]=None) \

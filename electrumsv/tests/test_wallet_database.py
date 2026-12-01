@@ -612,6 +612,25 @@ class TestTransactionCache:
         results = cache.get_unverified_entries(11)
         assert 1 == len(results)
 
+    def test_unverified_batch_limit_counts_only_eligible_transactions(self) -> None:
+        cache = TransactionCache(self.store)
+        template = Transaction.from_hex(tx_hex_1)
+        heights = [0, -1, 102] * 67 + [100] + [101] * 200
+        rows = []
+        eligible = []
+        for locktime, height in enumerate(heights):
+            tx = Transaction(template.version, template.inputs, template.outputs, locktime)
+            tx_hash = tx.hash()
+            rows.append((tx_hash, TxData(height=height), tx, TxFlags.StateCleared, None))
+            if height in (100, 101):
+                eligible.append(tx_hash)
+        with SynchronousWriter() as writer:
+            cache.add(rows, completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        assert [tx_hash for tx_hash, _ in cache.get_unverified_entries(100)] == eligible[:1]
+        assert [tx_hash for tx_hash, _ in cache.get_unverified_entries(101)] == eligible[:200]
+
     @pytest.mark.timeout(5)
     def test_apply_reorg(self) -> None:
         common_height = 5
