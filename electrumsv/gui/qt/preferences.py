@@ -72,12 +72,10 @@ class PreferencesDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
 
-
         apply_windows_title_bar(
             self,
             theme_from_config(app_state.config)
         )
-     
 
     def accept(self) -> None:
         if app_state.fx:
@@ -155,7 +153,6 @@ class PreferencesDialog(QDialog):
         vbox.addStretch(1)
         tab.setLayout(vbox)
 
-
     def general_widgets(self, tab: QWidget) -> None:
         # language
         lang_modifiable = app_state.config.is_modifiable('language')
@@ -175,10 +172,12 @@ class PreferencesDialog(QDialog):
         except ValueError:
             index = 0
         lang_combo.setCurrentIndex(index)
+
         def on_lang(index):
             lang_request = language_keys[index]
             if lang_request != app_state.config.get('language'):
                 app_state.config.set_key("language", lang_request, True)
+
         lang_combo.currentIndexChanged.connect(on_lang)
 
         nz_modifiable = app_state.config.is_modifiable('num_zeros')
@@ -191,12 +190,14 @@ class PreferencesDialog(QDialog):
         nz.setMaximum(app_state.decimal_point)
         nz.setValue(app_state.num_zeros)
         nz.setEnabled(nz_modifiable)
+
         def on_nz():
             value = nz.value()
             if app_state.num_zeros != value:
                 app_state.num_zeros = value
                 app_state.config.set_key('num_zeros', value, True)
                 app_state.app.num_zeros_changed.emit()
+
         nz.valueChanged.connect(on_nz)
 
         # unit_label = HelpLabel(_('Base unit') + ':', '\n'.join((
@@ -207,9 +208,11 @@ class PreferencesDialog(QDialog):
         unit_combo.view().setMinimumWidth(165)
         unit_combo.addItems(app_state.base_units)
         unit_combo.setCurrentIndex(app_state.base_units.index(app_state.base_unit()))
+
         def on_unit(index):
             app_state.set_base_unit(app_state.base_units[index])
             nz.setMaximum(app_state.decimal_point)
+
         unit_combo.currentIndexChanged.connect(on_unit)
 
         msg = _('Choose which online block explorer to use for functions that open a web browser')
@@ -220,8 +223,10 @@ class PreferencesDialog(QDialog):
         block_ex_combo.addItems(block_explorers)
         block_ex_combo.setCurrentIndex(block_ex_combo.findText(
             web.BE_from_config(app_state.config)))
+
         def on_be(index):
             app_state.config.set_key('block_explorer', block_explorers[index], True)
+
         block_ex_combo.currentIndexChanged.connect(on_be)
 
         # qr_label = HelpLabel(_('Video Device') + ':',
@@ -233,8 +238,10 @@ class PreferencesDialog(QDialog):
         for camera, device in system_cameras.items():
             qr_combo.addItem(camera, device)
         qr_combo.setCurrentIndex(qr_combo.findData(app_state.config.get("video_device")))
+
         def on_video_device(index):
             app_state.config.set_key("video_device", qr_combo.itemData(index), True)
+
         qr_combo.currentIndexChanged.connect(on_video_device)
 
         updatecheck_box = QGroupBox()
@@ -243,16 +250,20 @@ class PreferencesDialog(QDialog):
         # The main checkbox, which turns update checking on or off completely.
         updatecheck_cb = QCheckBox(_("Automatically check for software updates"))
         updatecheck_cb.setChecked(app_state.config.get('check_updates', True))
+
         def on_set_updatecheck(v):
             app_state.config.set_key('check_updates', v == Qt.Checked, save=True)
+
         updatecheck_cb.stateChanged.connect(on_set_updatecheck)
         updatecheck_vbox.addWidget(updatecheck_cb)
         # The secondary checkbox, which determines if unstable releases result in notifications.
         updatecheck_unstable_cb = QCheckBox(_("Ignore unstable releases"))
         updatecheck_unstable_cb.setChecked(
             app_state.config.get('check_updates_ignore_unstable', True))
+
         def on_set_updatecheck_unstable(v):
             app_state.config.set_key('check_updates_ignore_unstable', v == Qt.Checked, save=True)
+
         updatecheck_unstable_cb.stateChanged.connect(on_set_updatecheck_unstable)
         updatecheck_vbox.addWidget(updatecheck_unstable_cb)
 
@@ -411,7 +422,6 @@ class PreferencesDialog(QDialog):
         vbox.addStretch(1)
         tab.setLayout(vbox)
 
-
     def _wallet_widgets(self, wallet: Wallet,
                         account: Optional[AbstractAccount],
                         tab: QWidget) -> None:
@@ -452,6 +462,7 @@ class PreferencesDialog(QDialog):
             if wallet.get_boolean_setting(WalletSettings.USE_CHANGE, True) != should_enable:
                 wallet.set_boolean_setting(WalletSettings.USE_CHANGE, should_enable)
                 multiple_change_cb.setEnabled(should_enable)
+
         use_change_addresses_cb.stateChanged.connect(on_usechange)
 
         multiple_change_cb = QCheckBox(_('Use multiple change addresses'))
@@ -463,10 +474,12 @@ class PreferencesDialog(QDialog):
               'up large coin amounts and obfuscate the recipient key.'),
             _('This may result in higher transactions fees.')
         ]))
+
         def on_multiple_change_toggled(state: int) -> None:
             multiple = state == Qt.Checked
             if wallet.get_boolean_setting(WalletSettings.MULTIPLE_CHANGE, True) != multiple:
                 wallet.set_boolean_setting(WalletSettings.MULTIPLE_CHANGE, multiple)
+
         multiple_change_cb.stateChanged.connect(on_multiple_change_toggled)
 
         coinsplitting_option_cb = QCheckBox(_('Show coin-splitting option on the Send tab'))
@@ -477,10 +490,12 @@ class PreferencesDialog(QDialog):
             _('Whether to feature the the option to add Bitcoin SV only data to the transaction '
               'on the Send tab. Will only be shown for compatible account types.')
         )
+
         def on_coinsplitting_option_cb(state: int):
             should_enable = state == Qt.Checked
             if wallet.get_boolean_setting(WalletSettings.ADD_SV_OUTPUT) != should_enable:
                 wallet.set_boolean_setting(WalletSettings.ADD_SV_OUTPUT, should_enable)
+
         coinsplitting_option_cb.stateChanged.connect(on_coinsplitting_option_cb)
 
         options_box = QGroupBox()
@@ -499,6 +514,7 @@ class PreferencesDialog(QDialog):
             is_enabled = wallet.get_boolean_setting(WalletSettings.MULTIPLE_ACCOUNTS, True)
             if should_enable != is_enabled:
                 wallet.set_boolean_setting(WalletSettings.MULTIPLE_ACCOUNTS, should_enable)
+
         multiple_accounts_cb.stateChanged.connect(on_multiple_accounts_toggled)
 
         options_vbox.addWidget(multiple_accounts_cb)
@@ -516,11 +532,13 @@ class PreferencesDialog(QDialog):
         nz.setMaximum(MAXIMUM_TXDATA_CACHE_SIZE_MB)
         nz.setValue(transaction_cache_size)
         nz.setEnabled(nz_modifiable)
+
         def on_nz():
             value = nz.value()
             # This will not resize the cache, as we do not want to be doing it with every
             # change and some changes may be bad to actually put in place.
             wallet.set_cache_size_for_tx_bytedata(value)
+
         nz.valueChanged.connect(on_nz)
 
         tx_cache_layout = QHBoxLayout()
@@ -543,7 +561,7 @@ class PreferencesDialog(QDialog):
         nz_label = HelpLabel(_('Message size limit') + ':',
             _("This provides a denial of service limit for incoming messages. Messages that "
             "exceed this limit will be dropped. At this time our service connections work with "
-            "JSON messages, so any included data will have been convered to text and will be at "
+            "JSON messages, so any included data will have been converted to text and will be at "
             "least twice the size. Make this at least double the size of the largest transaction "
             "you expect to receive.\n\nChanges only apply to new connections, not existing ones. "
             "For now you must restart ElectrumSV to be sure that any changes are applied."))
@@ -551,14 +569,16 @@ class PreferencesDialog(QDialog):
         nz = QSpinBox()
         nz.setAlignment(Qt.AlignRight)
         nz.setMinimum(0)
-        nz.setMaximum(MAXIMUM_TXDATA_CACHE_SIZE_MB) # This is a UI hard limit, not txdata..
+        nz.setMaximum(MAXIMUM_TXDATA_CACHE_SIZE_MB)  # This is a UI hard limit, not txdata.
         nz.setValue(size_limit)
         nz.setEnabled(nz_modifiable)
+
         def on_nz():
             value = nz.value()
             # This will not resize the cache, as we do not want to be doing it with every
             # change and some changes may be bad to actually put in place.
             app_state.set_electrumx_message_size_limit(value)
+
         nz.valueChanged.connect(on_nz)
 
         tx_cache_layout = QHBoxLayout()
@@ -568,7 +588,63 @@ class PreferencesDialog(QDialog):
 
         form = FormSectionWidget(minimum_label_width=120)
         form.add_row(nz_label, tx_cache_layout)
-        # form.add_row(_('Message size limit'), tx_cache_layout)
+
+        # Connection security: TLS certificate verification.
+        verify_tls = QCheckBox(_('Verify TLS certificates'))
+        verify_tls.setChecked(
+            app_state.config.get('verify_tls_certificates', False)
+        )
+        verify_tls.setEnabled(
+            app_state.config.is_modifiable('verify_tls_certificates')
+        )
+        verify_tls.setToolTip(_(
+            "Require valid TLS certificates from trusted authorities "
+            "that match the server hostname. Self-signed certificates "
+            "will not be accepted.\n\n"
+            "Changes apply to new connections."
+        ))
+
+        def on_verify_tls(state):
+            app_state.config.set_key(
+                'verify_tls_certificates',
+                state != Qt.Unchecked
+            )
+
+        verify_tls.stateChanged.connect(on_verify_tls)
+
+        tls_box = QGroupBox()
+        tls_layout = QVBoxLayout(tls_box)
+        tls_layout.addWidget(verify_tls)
+
+        form.add_row(_('Connection security'), tls_box, True)
+
+        # Privacy: additional decoy script subscriptions.
+        decoy_subscriptions = QCheckBox(_('Enable decoy subscriptions'))
+        decoy_subscriptions.setChecked(
+            app_state.config.get('enable_decoy_subscriptions', False)
+        )
+        decoy_subscriptions.setEnabled(
+            app_state.config.is_modifiable('enable_decoy_subscriptions')
+        )
+        decoy_subscriptions.setToolTip(_(
+            "Adds extra script subscriptions to improve privacy. "
+            "This experimental feature does not guarantee anonymity. "
+            "Restart ElectrumSV after changing."
+        ))
+
+        def on_decoy_subscriptions(state):
+            app_state.config.set_key(
+                'enable_decoy_subscriptions',
+                state != Qt.Unchecked
+            )
+
+        decoy_subscriptions.stateChanged.connect(on_decoy_subscriptions)
+
+        privacy_box = QGroupBox()
+        privacy_layout = QVBoxLayout(privacy_box)
+        privacy_layout.addWidget(decoy_subscriptions)
+
+        form.add_row(_('Privacy'), privacy_box, True)
 
         vbox = QVBoxLayout()
         vbox.addWidget(form)
@@ -599,7 +675,7 @@ class PreferencesDialog(QDialog):
         # Theme selection
         theme_label = QLabel(_("Theme"))
         theme_combo = QComboBox()
-        theme_combo.addItems([_("Light"), _("Dark"), _("Pink"), _("Orange")])        
+        theme_combo.addItems([_("Light"), _("Dark"), _("Pink"), _("Orange")])
         theme_combo.view().setMinimumWidth(75)
 
         theme = app_state.app._theme
@@ -652,11 +728,9 @@ class PreferencesDialog(QDialog):
 
             apply_windows_title_bar(self, theme)
 
-
         theme_combo.currentIndexChanged.connect(on_theme_changed)
 
         vbox = QVBoxLayout()
         vbox.addWidget(form)
         vbox.addStretch(1)
         tab.setLayout(vbox)
-

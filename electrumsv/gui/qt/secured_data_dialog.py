@@ -124,7 +124,7 @@ class SecuredDataDialog(QDialog):
         form.add_row(_("Passphrase"), passphrase_widget, True)
 
         # -----------------------------
-        # Master private key
+        # Account extended private key
         # -----------------------------
         if keystore.derivation_type == DerivationType.BIP32 and keystore.xprv is not None:
             xprv_text = keystore.get_master_private_key(password)
@@ -133,7 +133,7 @@ class SecuredDataDialog(QDialog):
             xprv_edit.setFixedHeight(80)
             xprv_edit.addCopyButton(self._main_window.app)
             xprv_edit.setText(private_key.to_extended_key_string())
-            form.add_row(_("Master private key"), xprv_edit, True)
+            form.add_row(_("Account Extended Private Key"), xprv_edit, True)
 
         vbox.addWidget(form)
         vbox.addStretch(1)

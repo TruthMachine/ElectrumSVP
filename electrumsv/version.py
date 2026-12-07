@@ -1,4 +1,4 @@
-PACKAGE_VERSION = '0.2.0'                         # version of the client package
+PACKAGE_VERSION = '0.3.0'                         # version of the client package
 PACKAGE_DATE = '2026-09-17T12:00:00.000000-04:00'  # official timestamp for client package
 # Negotiate protocol in this range
 PROTOCOL_MIN = (1, 4)
