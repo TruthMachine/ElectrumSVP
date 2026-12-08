@@ -43,7 +43,7 @@ import weakref
 import aiorpcx
 import attr
 from bitcoinx import (Address, PrivateKey, PublicKey, hash_to_hex_str, hash160, hex_str_to_hash,
-    MissingHeader, Ops, P2MultiSig_Output, P2PK_Output, P2SH_Address, pack_byte, push_item, Script)
+    MissingHeader, Ops, PackingError, P2MultiSig_Output, P2PK_Output, P2SH_Address, pack_byte, push_item, Script)
 from bitcoinx import Bitcoin, P2PKH_Address
 
 from . import coinchooser
@@ -1786,7 +1786,11 @@ class AbstractAccount:
             # TODO(rt12) Once we've moved away from indexer state being authoritative
             # over the contents of a wallet, we should be able to add this to the
             # database as an non-owned input transaction.
-            return Transaction.from_hex(tx_hex)
+            try:
+                return Transaction.from_hex(tx_hex)
+            except (PackingError, TypeError, ValueError):
+                self._logger.warning("invalid previous transaction returned for %s", txid)
+                return None
 
     def _add_hardware_derivation_context(self, tx: Transaction) -> None:
         # add output info for hw wallets

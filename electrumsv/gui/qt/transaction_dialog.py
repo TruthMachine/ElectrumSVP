@@ -25,6 +25,7 @@
 
 import concurrent
 import copy
+from threading import Event
 import datetime
 import enum
 from functools import partial
@@ -64,7 +65,7 @@ from .constants import UIBroadcastSource
 from .util import (Buttons, ButtonsLineEdit, ColorScheme, FormSectionWidget, MessageBox,
     MessageBoxMixin, MyTreeWidget, read_QIcon, WaitingDialog)
 
-from electrumsv.exceptions import PreviousTransactionsMissingException
+from electrumsv.exceptions import PreviousTransactionsMissingException, UserCancelled
 
 
 logger = logs.get_logger("tx-dialog")
@@ -72,7 +73,7 @@ logger = logs.get_logger("tx-dialog")
 
 
 def _retrieve_previous_transactions(account: AbstractAccount, tx: Transaction,
-        tx_context) -> Dict[bytes, Transaction]:
+        tx_context, stopped: Event) -> Dict[bytes, Transaction]:
     # Remove cached parent transactions that don't match their dictionary keys.
     tx_context.prev_txs = {
         tx_hash: prev_tx
@@ -80,10 +81,21 @@ def _retrieve_previous_transactions(account: AbstractAccount, tx: Transaction,
         if prev_tx.hash() == tx_hash
     }
 
+    # Keep one input per parent in this retrieval-only copy. Missing parents are retried
+    # only on request, even when several inputs spend from the same parent.
+    distinct_inputs = {}
+    for txin in tx.inputs:
+        if not txin.is_coinbase():
+            distinct_inputs.setdefault(txin.prev_hash, txin)
+    tx.inputs = list(distinct_inputs.values())
+
+    def stop_after_close(*_args):
+        if stopped.is_set():
+            raise UserCancelled()
+
     try:
-        account.obtain_previous_transactions(tx, tx_context)
-    except PreviousTransactionsMissingException:
-        # Keep any parent transactions that were retrieved successfully.
+        account.obtain_previous_transactions(tx, tx_context, update_cb=stop_after_close)
+    except (PreviousTransactionsMissingException, UserCancelled):
         pass
 
     return {
@@ -165,6 +177,8 @@ class TxDialog(QDialog, MessageBoxMixin):
         self._prompt_if_unsaved = prompt_if_unsaved
         self._saved = False
         self._closed = False
+        self._input_lookup_stopped = Event()
+        self._inspected_parents = {}
         self._previous_transactions_future = None
         self._previous_transactions_running = False
 
@@ -261,13 +275,15 @@ class TxDialog(QDialog, MessageBoxMixin):
 
 
     def _start_previous_transaction_retrieval(self) -> None:
-        if self._account is None or self._previous_transactions_running:
+        if self._closed or self._account is None or self._previous_transactions_running:
             return
 
+        tx_context = copy.deepcopy(self.tx.context)
+        tx_context.prev_txs.update(self._inspected_parents)
         missing_transactions = any(
             not txin.is_coinbase() and (
-                txin.prev_hash not in self.tx.context.prev_txs or
-                self.tx.context.prev_txs[txin.prev_hash].hash() != txin.prev_hash
+                txin.prev_hash not in tx_context.prev_txs or
+                tx_context.prev_txs[txin.prev_hash].hash() != txin.prev_hash
             )
             for txin in self.tx.inputs
         )
@@ -275,11 +291,11 @@ class TxDialog(QDialog, MessageBoxMixin):
             return
 
         tx = copy.deepcopy(self.tx)
-        tx_context = copy.deepcopy(self.tx.context)
-
         self._previous_transactions_running = True
+        self._retry_input_lookup.setEnabled(False)
         self._previous_transactions_future = app_state.app.run_in_thread(
             _retrieve_previous_transactions, self._account, tx, tx_context,
+            self._input_lookup_stopped,
             on_done=self._on_previous_transactions_retrieved)
 
     def _on_previous_transactions_retrieved(self, future) -> None:
@@ -290,23 +306,9 @@ class TxDialog(QDialog, MessageBoxMixin):
             return
 
         try:
-            previous_transactions = future.result()
+            self._inspected_parents.update(future.result())
         except Exception:
             logger.exception("failed retrieving previous transactions")
-            return
-
-        for tx_hash, prev_tx in previous_transactions.items():
-            if prev_tx.hash() == tx_hash:
-                self.tx.context.prev_txs[tx_hash] = prev_tx
-
-        for txin in self.tx.inputs:
-            if txin.is_coinbase() or txin.value is not None:
-                continue
-
-            prev_tx = self.tx.context.prev_txs.get(txin.prev_hash)
-            if prev_tx is not None and prev_tx.hash() == txin.prev_hash:
-                if 0 <= txin.prev_idx < len(prev_tx.outputs):
-                    txin.value = prev_tx.outputs[txin.prev_idx].value
 
         self._i_table.clear()
         self._o_table.clear()
@@ -315,6 +317,13 @@ class TxDialog(QDialog, MessageBoxMixin):
 
     def _on_dialog_finished(self, result: int) -> None:
         self._closed = True
+        self._input_lookup_stopped.set()
+        if self._previous_transactions_future is not None:
+            self._previous_transactions_future.cancel()
+
+    def _inspection_parent(self, tx_hash: bytes) -> Optional[Transaction]:
+        parent = self._inspected_parents.get(tx_hash) or self.tx.context.prev_txs.get(tx_hash)
+        return parent if parent is not None and parent.hash() == tx_hash else None
 
 
 
@@ -451,7 +460,7 @@ class TxDialog(QDialog, MessageBoxMixin):
                                                'ElectrumSV if you want to get connected'))
 
         can_sign = (
-            not self.tx.is_complete() and
+            self._account is not None and not self.tx.is_complete() and
             (
                 self._account.can_sign(self.tx) or
                 isinstance(
@@ -467,15 +476,10 @@ class TxDialog(QDialog, MessageBoxMixin):
         tx_id = hash_to_hex_str(tx_info.hash)
         self.tx_hash_e.setText(tx_id)
 
-        if tx_info_fee is None:
-            try:
-                # Try and compute fee. We don't always have 'value' in all the inputs though. :/
-                tx_info_fee = self.tx.get_fee()
-            except TypeError: # At least one of the XTxInputs does not have an attached value.
-                pass
-            else:
-                if tx_info_fee < 0:
-                    tx_info_fee = None
+        if tx_info_fee is None and self._inspected_input_total is not None:
+            fee = self._inspected_input_total - self.tx.output_value()
+            if fee >= 0:
+                tx_info_fee = fee
 
         if self.tx.context.description is None:
             self.tx_desc.hide()
@@ -662,6 +666,9 @@ class TxDialog(QDialog, MessageBoxMixin):
         input_header_layout.addWidget(QLabel(_("Inputs") + ' (%d)' % len(self.tx.inputs)))
         input_header_layout.addStretch(1)
         input_header_layout.addWidget(self._spent_value_label)
+        self._retry_input_lookup = QPushButton(_("Retry"))
+        self._retry_input_lookup.clicked.connect(self._start_previous_transaction_retrieval)
+        input_header_layout.addWidget(self._retry_input_lookup)
 
         self._received_value_label = QLabel()
         output_header_layout = QHBoxLayout()
@@ -714,34 +721,8 @@ class TxDialog(QDialog, MessageBoxMixin):
             [ TxoKeyType(txin.prev_hash, txin.prev_idx) for txin in self.tx.inputs ])
         prev_txo_dict = { TxoKeyType(r.tx_hash, r.tx_index): r for r in prev_txos }
 
-        # Resolve input values from cached previous transactions where possible.
         input_values = []
-        for txin in self.tx.inputs:
-            if txin.is_coinbase():
-                continue
-
-            value = txin.value
-            txo_key = TxoKeyType(txin.prev_hash, txin.prev_idx)
-
-            prev_txo = prev_txo_dict.get(txo_key)
-            if prev_txo is not None:
-                value = prev_txo.value
-            elif value is None:
-                prev_tx = self.tx.context.prev_txs.get(txin.prev_hash)
-                if prev_tx is not None and prev_tx.hash() == txin.prev_hash:
-                    if 0 <= txin.prev_idx < len(prev_tx.outputs):
-                        value = prev_tx.outputs[txin.prev_idx].value
-
-            input_values.append(value)
-
-        if all(value is not None for value in input_values):
-            spent_value = sum(input_values)
-            spent_text = app_state.format_amount(spent_value)
-        else:
-            spent_text = _("Unknown")
-
-        self._spent_value_label.setText(_("Spent input value") +": "+ spent_text)
-
+        missing_parent = False
         for tx_index, txin in enumerate(self.tx.inputs):
             account_name = ""
             source_text = ""
@@ -754,14 +735,15 @@ class TxDialog(QDialog, MessageBoxMixin):
             else:
                 prev_hash_hex = hash_to_hex_str(txin.prev_hash)
                 source_text = f"{prev_hash_hex}:{txin.prev_idx}"
-                # There are only certain kinds of transactions that have values on the inputs,
-                # likely deserialised incomplete transactions from cosigners. Others?
+                prev_txo = prev_txo_dict.get(txo_key)
+                parent = self._inspection_parent(txin.prev_hash)
                 value = txin.value
-                if value is None:
-                    prev_tx = self.tx.context.prev_txs.get(txin.prev_hash)
-                    if prev_tx is not None and prev_tx.hash() == txin.prev_hash:
-                        if 0 <= txin.prev_idx < len(prev_tx.outputs):
-                            value = prev_tx.outputs[txin.prev_idx].value
+                if prev_txo is not None:
+                    value = prev_txo.value
+                elif value is None and parent is not None and 0 <= txin.prev_idx < len(parent.outputs):
+                    value = parent.outputs[txin.prev_idx].value
+                missing_parent |= parent is None
+                input_values.append(value)
                 if self._account is not None:
                     keyinstance_id = get_keyinstance_id(self._account, txo_key)
                     if keyinstance_id is not None:
@@ -771,9 +753,7 @@ class TxDialog(QDialog, MessageBoxMixin):
                         is_change = compare_key_path(self._account, keyinstance_id, CHANGE_SUBPATH)
                         account_name = name_for_account(self._account)
 
-                        prev_txo = prev_txo_dict.get(txo_key, None)
                         if prev_txo is not None and is_tx_complete:
-                            value = prev_txo.value
                             if is_tx_known:
                                 # The transaction has been added to the account.
                                 is_broken = (prev_txo.flags & TransactionOutputFlag.IS_SPENT) == 0
@@ -795,6 +775,17 @@ class TxDialog(QDialog, MessageBoxMixin):
             item.setTextAlignment(InputColumns.AMOUNT, Qt.AlignRight | Qt.AlignVCenter)
             item.setFont(InputColumns.AMOUNT, self._monospace_font)
             i_table.addTopLevelItem(item)
+
+        self._inspected_input_total = (
+            sum(input_values) if input_values and all(v is not None for v in input_values)
+            else None
+        )
+        spent_text = app_state.format_amount(self._inspected_input_total) \
+            if self._inspected_input_total is not None else _("Unknown")
+        self._spent_value_label.setText(_("Spent input value") + ": " + spent_text)
+        can_retry = missing_parent and self._account is not None and self._main_window.network is not None
+        self._retry_input_lookup.setVisible(can_retry)
+        self._retry_input_lookup.setEnabled(can_retry and not self._previous_transactions_running)
 
         # TODO: Rewrite this to be lot simpler when we have better TXO management. At this time
         # we do not track UTXOs except when a transaction is known to the network as we rely on
@@ -969,9 +960,9 @@ class InputTreeWidget(MyTreeWidget):
 
         tx_hash = item.data(InputColumns.INDEX, Roles.TX_HASH)
         dialog = self.parent()
-        prev_tx = dialog.tx.context.prev_txs.get(tx_hash)
-        have_context_tx = prev_tx is not None and prev_tx.hash() == tx_hash
-        have_tx = have_context_tx or dialog._account.have_transaction_data(tx_hash)
+        have_tx = dialog._inspection_parent(tx_hash) is not None or (
+            dialog._account is not None and dialog._account.have_transaction_data(tx_hash)
+        )
 
         tx_id = hash_to_hex_str(tx_hash)
         tx_URL = web.BE_URL(self._main_window.config, 'tx', tx_id)
@@ -990,13 +981,13 @@ class InputTreeWidget(MyTreeWidget):
         dialog = self.parent()
         account = dialog._account
 
-        prev_tx = dialog.tx.context.prev_txs.get(tx_hash)
-        if prev_tx is not None and prev_tx.hash() == tx_hash:
+        prev_tx = dialog._inspection_parent(tx_hash)
+        if prev_tx is not None:
             self._main_window.show_transaction(account, prev_tx)
             return
 
         try:
-            tx = account.get_transaction(tx_hash)
+            tx = account.get_transaction(tx_hash) if account is not None else None
         except MissingRowError:
             MessageBox.show_error(_("This transaction is unrelated to your wallet."
                 " For now use a blockchain explorer."))
