@@ -17,6 +17,9 @@ class QtAppStateProxy(AppStateProxy):
         # Initialize base proxy
         super().__init__(config, gui_kind)
 
+        from electrumsv import verification_utils
+        verification_utils.initialize_profile(config)
+
         # Set the global proxy so app_state.config exists
         AppState.set_proxy(self)
 

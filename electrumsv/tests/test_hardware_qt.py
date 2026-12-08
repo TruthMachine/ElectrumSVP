@@ -285,11 +285,38 @@ def test_cancelled_password_restores_transaction_signing_controls(gui):
     tx, _ = transaction()
     window = Mock()
     window.sign_tx.return_value = None  # @protected exits before starting a worker.
-    dialog = SimpleNamespace(tx=tx, _payment_request=None, _main_window=window,
+    dialog = SimpleNamespace(tx=tx, _payment_request=None, _main_window=window, _account=None,
         sign_button=Mock(), partial_sign_button=Mock(), update=Mock())
     TxDialog.sign(dialog, input_indexes={1})
     window.sign_tx.assert_called_once()
     assert window.sign_tx.call_args.kwargs['input_indexes'] == {1}
+    dialog.update.assert_called_once()
+    window.pop_top_level_window.assert_called_once_with(dialog)
+
+
+@pytest.mark.parametrize("account_class, method", [
+    ("ImportedAddressAccount", "sign_imported_address_tx"),
+    ("ImportedPrivkeyAccount", "sign_imported_privkey_tx"),
+])
+def test_imported_accounts_keep_their_offline_signing_flow(gui, account_class, method):
+    from electrumsv.gui.qt import transaction_dialog as module
+    from electrumsv.tests.test_external_signing import transaction
+
+    tx, _ = transaction()
+    window = Mock()
+    account = object.__new__(getattr(module, account_class))
+    dialog = SimpleNamespace(tx=tx, _payment_request=None, _main_window=window, _account=account,
+        sign_button=Mock(), partial_sign_button=Mock(), update=Mock())
+    signer = getattr(window, method)
+    def finish_signing(*args, **kwargs):
+        args[-1](False)
+        return True
+
+    signer.side_effect = finish_signing
+    module.TxDialog.sign(dialog)
+
+    signer.assert_called_once()
+    window.sign_tx.assert_not_called()
     dialog.update.assert_called_once()
     window.pop_top_level_window.assert_called_once_with(dialog)
 

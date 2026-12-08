@@ -164,9 +164,12 @@ class _ItemModel(QAbstractItemModel):
         self.dataChanged.emit(cell_index, cell_index)
 
     def invalidate_column(self, column: int) -> None:
+        row_count = self.rowCount(QModelIndex())
+        if not row_count:
+            return
+
         start_index = self.createIndex(0, column)
-        row_count = self.rowCount(start_index)
-        end_index = self.createIndex(row_count-1, column)
+        end_index = self.createIndex(row_count - 1, column)
         self.dataChanged.emit(start_index, end_index)
 
     def invalidate_row(self, row: int) -> None:
@@ -462,7 +465,7 @@ class TransactionView(QTableView):
         self._dispatch_updates(pending_actions, pending_state)
 
     def _have_pending_updates(self) -> bool:
-        return len(self._pending_actions) or len(self._pending_state)
+        return bool(self._pending_actions or self._pending_state)
 
     @profiler
     def _dispatch_updates(self, pending_actions: Set[ListActions],
@@ -493,17 +496,16 @@ class TransactionView(QTableView):
         self._update_transactions(updates, pending_state)
 
         for action in pending_actions:
-            if ListActions.RESET_VALUES:
+            if action == ListActions.RESET_VALUES:
                 self._base_model.invalidate_column(VALUE_COLUMN)
-            elif ListActions.RESET_FIAT_VALUES:
+            elif action == ListActions.RESET_FIAT_VALUES:
                 fx = app_state.fx
                 flag = fx and fx.get_fiat_address_config()
-                # This will show or hide the relevant columns as applicable.
                 self._set_fiat_columns_enabled(flag)
-                # This will notify the model that the relevant cells are changed.
                 self._base_model.invalidate_column(FIAT_VALUE_COLUMN)
             else:
                 self._logger.error("_on_update_check action %s not applied", action)
+
 
     def _validate_account_event(self, account_ids: Set[int]) -> bool:
         return self._account_id in account_ids
@@ -567,7 +569,7 @@ class TransactionView(QTableView):
 
         matches = self._match_transactions(tx_hashes)
         if len(matches) != len(tx_hashes):
-            matched_tx_hashes = [ line.hash for (row, line) in matches ]
+            matched_tx_hashes = { line.hash for (row, line) in matches }
             # The add database write has not completed yet.
             self._logger.debug("_update_transactions missing entries %s",
                 [ hash_to_hex_str(a) for a in tx_hashes if a not in matched_tx_hashes ])
@@ -586,11 +588,16 @@ class TransactionView(QTableView):
 
         self.changed_signal.emit(self._account_id)
 
+
     def _remove_transactions(self, tx_hashes: List[bytes]) -> None:
         self._logger.debug("_remove_transactions %d", len(tx_hashes))
+        if not tx_hashes:
+            return
+
         matches = self._match_transactions(tx_hashes)
-        if len(tx_hashes) != len(tx_hashes):
-            matched_tx_hashes = [ line.hash for (row, line) in matches ]
+
+        if len(matches) != len(tx_hashes):
+            matched_tx_hashes = { line.hash for (row, line) in matches }
             self._logger.debug("_remove_transactions missing entries %s",
                 [ hash_to_hex_str(a) for a in tx_hashes if a not in matched_tx_hashes ])
 
@@ -601,7 +608,8 @@ class TransactionView(QTableView):
         if len(matches):
             self.changed_signal.emit(self._account_id)
 
-    def _mark_transactions_updated(self, tx_hashes: List[bytes]) -> List[bytes]:
+
+    def _mark_transactions_updated(self, tx_hashes: List[bytes]) -> None:
         with self._update_lock:
             for tx_hash in tx_hashes:
                 flags = self._pending_state.get(tx_hash, EventFlags.UNSET)

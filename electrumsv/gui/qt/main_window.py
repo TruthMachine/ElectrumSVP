@@ -72,7 +72,9 @@ from electrumsv.util import (
     get_wallet_name_from_path
 )
 from electrumsv.version import PACKAGE_VERSION
-from electrumsv.wallet import AbstractAccount, UTXO, Wallet
+from electrumsv.wallet import (
+    AbstractAccount, ImportedPrivkeyAccount, UTXO, Wallet
+)
 from electrumsv.wallet_database.tables import InvoiceRow, KeyInstanceRow, WalletEventRow
 import electrumsv.web as web
 
@@ -94,7 +96,10 @@ from .sweep_private_key_dialog import SweepPrivateKeyDialog
 
 from .theme import Theme, theme_from_config, apply_windows_title_bar, wallet_window_style
 
-PACKAGE_VERSION = "v0.2.0"  # override the packaged version
+from electrumsv.imported_address_signing import sign_imported_address_inputs
+
+
+PACKAGE_VERSION = "v0.3.0"  # override the packaged version
 
 
 logger = logs.get_logger("mainwindow")
@@ -1339,20 +1344,29 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
     last_notify_tx_time = 0.0
     notify_tx_rate = 30.0
 
+
     def _notify_tx_cb(self) -> None:
         n_ok = 0
         if self.network and self.network.is_connected():
             num_txns = len(self.tx_notifications)
             if num_txns:
-                # Combine the transactions
+                # Collect transaction hashes and fetch their deltas in batches.
+                valid_transactions = [
+                    (tx, tx.hash()) for tx in self.tx_notifications if tx
+                ]
+                transaction_values = self._wallet.get_transaction_deltas_many(
+                    [tx_hash for _tx, tx_hash in valid_transactions]
+                )
+
+                # Combine the transactions.
                 total_amount = 0
                 total_delta = 0
-                for tx in self.tx_notifications:
-                    if tx:
-                        for result in self._wallet.get_transaction_deltas(tx.hash()):
-                            total_amount += result.total
-                            total_delta += abs(result.total)
-                        n_ok += 1
+                for _tx, tx_hash in valid_transactions:
+                    for result in transaction_values.get(tx_hash, []):
+                        total_amount += result.total
+                        total_delta += abs(result.total)
+                    n_ok += 1
+
                 if n_ok and total_delta:
                     self._logger.debug("Notifying GUI %d tx", n_ok)
                     if n_ok > 1:
@@ -1367,6 +1381,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
         if self.tx_notify_timer:
             self.tx_notify_timer.stop()
             self.tx_notify_timer = None
+
 
     def _notify_transactions(self) -> None:
         if self.tx_notify_timer or not len(self.tx_notifications) or self.cleaned_up:
@@ -1532,12 +1547,17 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
             if local_height < server_height or server_height == 0:
                 # Headers still syncing
                 text = _("Syncing headers… (height %d)") % local_height
-            elif (request_count > response_count and local_height >= min_connected_height):
+            elif (local_height >= min_connected_height
+                  and (request_count > response_count or not self._wallet.is_synchronized())):
                 # Wallet/account sync after headers, only if above safety floor
-                text = _("Synchronizing wallet… %d/%d") % (response_count, request_count)
+                if request_count > response_count:
+                    text = _("Synchronizing wallet… %d/%d") % (response_count, request_count)
+                else:
+                    text = _("Synchronizing wallet…")
             elif (local_height >= min_connected_height
                   and local_height == server_height
-                  and request_count == response_count):
+                  and request_count == response_count
+                  and self._wallet.is_synchronized()):
                 # Fully caught up
                 text = _("Connected")
             else:
@@ -1598,7 +1618,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
 
     def is_send_view_active(self) -> None:
         return self._send_view is not None and self._account is not None and \
-            self._account.can_spend()
+            self._account.can_create_unsigned_transactions()
 
     def is_receive_view_active(self) -> None:
         return self._receive_view is not None and self._account_id is not None
@@ -1649,7 +1669,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
             text: Optional[str] = None
             if account_id is not None:
                 account = self._wallet.get_account(account_id)
-                if account.can_spend():
+                if account.can_create_unsigned_transactions():
                     view = SendView(self, self._account_id)
                 else:
                     text = _("This functionality is not available for this type of account.")
@@ -1801,6 +1821,143 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
 
         WaitingDialog(window, _('Signing transaction...'), sign_tx, on_done=on_done,
             title=_("Transaction signing"))
+
+
+
+    def sign_imported_address_tx(self, tx: Transaction,
+            callback: Callable[[bool], None], window=None) -> None:
+        """Sign imported-address P2PKH inputs using one or more WIF keys."""
+        parent = window or self
+
+        dialog = QDialog(parent)
+        dialog.setWindowTitle(_('Offline transaction signing'))
+        dialog.setMinimumWidth(600)
+
+        layout = QVBoxLayout(dialog)
+
+        layout.addWidget(QLabel(
+            _('Enter one or more WIF private keys, one per line:')
+        ))
+
+        wif_e = QTextEdit()
+        wif_e.setAcceptRichText(False)
+        wif_e.setPlaceholderText(
+            _('Paste WIF private keys here, one per line')
+        )
+        wif_e.setMinimumHeight(180)
+        layout.addWidget(wif_e)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+
+        cancel_button = QPushButton(_('Cancel'))
+        ok_button = QPushButton(_('Sign'))
+
+        cancel_button.clicked.connect(dialog.reject)
+        ok_button.clicked.connect(dialog.accept)
+
+        buttons.addWidget(cancel_button)
+        buttons.addWidget(ok_button)
+        layout.addLayout(buttons)
+
+        dialog.resize(600, 240)
+
+        if dialog.exec_() != QDialog.Accepted:
+            callback(False)
+            return
+
+        wifs = [
+            line.strip()
+            for line in wif_e.toPlainText().splitlines()
+            if line.strip()
+        ]
+
+        if not wifs:
+            parent.show_error(_('At least one private key is required.'))
+            callback(False)
+            return
+
+        def on_done(future: concurrent.futures.Future) -> None:
+            try:
+                result = future.result()
+            except Exception as exc:
+                self.on_exception(exc)
+                callback(False)
+            else:
+                summary = (
+                    _('Inputs signed: %d') % result.signed + '\n' +
+                    _('Already signed: %d') % result.already_signed + '\n' +
+                    _('Unmatched inputs: %d') % result.unmatched + '\n' +
+                    _('Unsupported inputs: %d') % result.unsupported + '\n\n' +
+                    _('Transaction complete: %s') %
+                    (_('Yes') if result.complete else _('No'))
+                )
+                parent.show_message(summary)
+                callback(True)
+
+        def sign_imported_tx(update_cb: WaitingUpdateCallback):
+            result = sign_imported_address_inputs(tx, wifs)
+            update_cb(False, _('Done.'))
+            return result
+
+        WaitingDialog(
+            parent,
+            _('Signing transaction...'),
+            sign_imported_tx,
+            on_done=on_done,
+            title=_('Offline transaction signing'),
+        )
+
+
+
+    @protected
+    def sign_imported_privkey_tx(self, account: ImportedPrivkeyAccount,
+            tx: Transaction, callback: Callable[[bool], None], password: str,
+            window=None) -> bool:
+        """Sign imported-address P2PKH inputs using keys from an imported-key account."""
+        parent = window or self
+        keyinstance_ids = account.get_keyinstance_ids()
+
+        if not keyinstance_ids:
+            parent.show_error(_('This account contains no imported private keys.'))
+            callback(False)
+            return True
+
+        def on_done(future: concurrent.futures.Future) -> None:
+            try:
+                result = future.result()
+            except Exception as exc:
+                self.on_exception(exc)
+                callback(False)
+            else:
+                summary = (
+                    _('Inputs signed: %d') % result.signed + '\n' +
+                    _('Already signed: %d') % result.already_signed + '\n' +
+                    _('Unmatched inputs: %d') % result.unmatched + '\n' +
+                    _('Unsupported inputs: %d') % result.unsupported + '\n\n' +
+                    _('Transaction complete: %s') %
+                    (_('Yes') if result.complete else _('No'))
+                )
+                parent.show_message(summary)
+                callback(True)
+
+        def sign_imported_tx(update_cb: WaitingUpdateCallback):
+            wifs = [
+                account.export_private_key(keyinstance_id, password)
+                for keyinstance_id in keyinstance_ids
+            ]
+            result = sign_imported_address_inputs(tx, wifs)
+            update_cb(False, _('Done.'))
+            return result
+
+        WaitingDialog(
+            parent,
+            _('Signing transaction...'),
+            sign_imported_tx,
+            on_done=on_done,
+            title=_('Transaction signing'),
+        )
+        return True
 
     def broadcast_transaction(self, account: Optional[AbstractAccount], tx: Transaction,
             success_text: Optional[str]=None, window=None) -> Optional[str]:
@@ -2113,13 +2270,13 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
 
         name_edit = ButtonsLineEdit(wallet_name)
         name_edit.setReadOnly(True)
-        name_edit.addButton("icons8-opened-folder-windows.svg",
+        name_edit.addButton("icons8-opened-folder-windows.png",
             partial(open_file_explorer, wallet_filepath), _("View file in filesystem"))
         name_edit.addCopyButton(self.app)
 
         path_edit = ButtonsLineEdit(wallet_dirpath)
         path_edit.setReadOnly(True)
-        path_edit.addButton("icons8-opened-folder-windows.svg",
+        path_edit.addButton("icons8-opened-folder-windows.png",
             partial(open_file_explorer, wallet_dirpath), _("View location in filesystem"))
         path_edit.addCopyButton(self.app)
 
@@ -2740,6 +2897,8 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
             for keystore in account.get_keystores():
                 keystore.clean_up()
 
+        # Clear console namespace references before Qt/Python shutdown.
+        self.console.clean_up()
         self._logger.debug('closing wallet window %s', self._wallet)
 
 

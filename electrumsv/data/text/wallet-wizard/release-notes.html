@@ -1,54 +1,77 @@
 <html>
     <body>
         <p style="color:#d17a00; font-weight:bold;">
-            <b>ElectrumSVP 0.2.0:</b> Official release.
+            <b>ElectrumSVP 0.3.0:</b> Official release.
         </p>
 
         <p>
-            This release includes improvements to security, verification,
-            transaction control, reliability, platform compatibility, and
-            usability.
-        </p>
-
-        <p>
-            For the full release overview, please refer to the
-            <a href="https://electrumsv.io/articles/2026/electrumsvp-0_2_0.html" target="_blank">
-                official release article
-            </a>.
+            This release introduces substantial improvements to networking,
+            synchronization, security, privacy, transaction verification,
+            offline signing, and wallet functionality. Particular attention
+            has been given to improving reliability and performance when
+            working with large wallets and high-transaction-count addresses.
         </p>
 
         <ul>
-            <li><b>Header security & reliability:</b> Improved header integrity checks, synchronization reliability, and recovery tools, including a new Refresh Headers option.</li>
+            <li><b>ElectrumR support:</b> Added support for ElectrumR servers, expanding server compatibility and improving transaction-history retrieval and synchronization capabilities.</li>
 
-            <li><b>BREAD verification:</b> Faster verification using locally stored proof data, with improved support for unconfirmed transactions and BREAD JSON export.</li>
+            <li><b>Paginated transaction history:</b> Introduced paginated history retrieval to improve synchronization and handling of wallets and addresses containing large transaction histories.</li>
 
-            <li><b>BREAD export on Windows:</b> Fixed the BREAD export cache path so cached verification data is stored and accessed correctly on Windows.</li>
+            <li><b>Network reliability improvements:</b> Improved network connection management, server monitoring, reconnection handling, subscription processing, and synchronization logic for more resilient operation.</li>
 
-            <li><b>Fee system improvements:</b> Overhauled fee handling and display with greater control, transparency, and additional fee safeguards.</li>
+            <li><b>Synchronization improvements:</b> Improved wallet synchronization, address discovery, subscription batching, transaction retrieval, and synchronization status monitoring, particularly for large wallets.</li>
 
-            <li><b>UTXO & coin control:</b> Overhauled coin splitting and UTXO management with improved coin selection and fee control.</li>
+            <li><b>TLS security improvements:</b> Improved TLS certificate verification and server connection security, with better handling of certificate validation and secure server connections.</li>
 
-            <li><b>Account & key management:</b> Improved multiple-account support, duplicate-key protection, imported private-key account handling, and custom derivation path display.</li>
+            <li><b>Experimental privacy feature:</b> Introduced experimental dummy script-hash subscriptions, allowing wallets to issue additional subscriptions that may help obscure which script hashes belong to the wallet. This feature is experimental and does not guarantee anonymity.</li>
 
-            <li><b>Address freezing:</b> Improved freeze/unfreeze controls and clearer visual indicators in the Destinations tab.</li>
+            <li><b>BREAD verification:</b> Continued improvements to BREAD-based SPV verification, including more efficient handling of locally stored proof data and verification workflows.</li>
 
-            <li><b>Themes:</b> Added Light, Dark, Pink, and Orange themes through Preferences.</li>
+            <li><b>BREAD export:</b> Improved BREAD verification-data export capabilities for use with external tools and independent verification workflows.</li>
 
-            <li><b>USD conversion:</b> Improved fiat conversion with additional providers including Banana Blocks and Whatsonchain.</li>
+            <li><b>Offline signing support:</b> Improved support for offline transaction signing workflows, allowing transaction creation and signing to be performed in separated environments.</li>
 
-            <li><b>Security fixes:</b> Fixed a nonce issue affecting sweep signing and added various transaction and verification safeguards.</li>
+            <li><b>Animated QR protocol:</b> Added animated QR support for transferring transaction data between devices, facilitating communication between online and offline signing environments.</li>
 
-            <li><b>Seed storage security:</b> Fixed a security issue that could cause BIP39 mnemonic seed words to be stored in plaintext in wallet metadata. Existing affected wallets are migrated to remove the plaintext seed data.</li>
+            <li><b>Watch-only wallets:</b> Improved support for watch-only wallet workflows, allowing users to monitor addresses and transaction activity without importing private keys.</li>
 
-            <li><b>Platform compatibility:</b> Fixed several Python 3.10 compatibility issues and Linux segmentation faults affecting recent Ubuntu and Arch-based environments.</li>
+            <li><b>Imported-address support:</b> Improved handling of imported addresses and large address histories, including synchronization and transaction discovery.</li>
 
-            <li><b>Bug fixes & UI:</b> Fixed Windows QR scanning and macOS wallet data-path issues, along with numerous smaller interface and reliability improvements.</li>
+            <li><b>Transaction retrieval:</b> Improved previous-transaction retrieval and handling, with additional safeguards for transaction data used in verification and signing workflows.</li>
+
+            <li><b>Header synchronization and recovery:</b> Continued improvements to blockchain header synchronization, integrity checking, and recovery handling.</li>
+
+            <li>
+                <b>Wallet history performance:</b> Improved transaction-history
+                retrieval, processing, sorting, and display performance,
+                particularly when working with wallets containing very large
+                histories.
+            </li>
+
+            <li>
+                <b>Wallet management:</b> Further improvements to wallet account
+                handling, address management, and general wallet usability.
+            </li>
+
+            <li>
+                <b>Interface improvements:</b> Continued refinements to wallet
+                navigation, transaction management, and the overall user
+                interface.
+            </li>
+
         </ul>
 
         <p>
-            This is an official release. Please report crashes, verification
-            problems, transaction issues, or other unexpected behavior with as
-            much detail as possible.
+            ElectrumSVP 0.3.0 represents a significant step forward in the
+            project's continued development, with particular emphasis on
+            large-wallet synchronization, network resilience, batched RPC
+            requests, SPV verification, and offline transaction workflows.
+        </p>
+
+        <p>
+            This is an official release. Please report crashes, synchronization
+            problems, verification issues, transaction errors, or other
+            unexpected behavior with as much detail as possible.
         </p>
     </body>
 </html>

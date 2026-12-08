@@ -549,6 +549,7 @@ class AddAccountWizardPage(QWizardPage):
 
 
 
+
 class WatchOnlyAccountPage(QWizardPage):
     def __init__(self, wizard: AccountWizard) -> None:
         super().__init__(wizard)
@@ -556,16 +557,35 @@ class WatchOnlyAccountPage(QWizardPage):
         self.setTitle(_("Watch-only account"))
         self.setFinalPage(True)
 
-        self._label = QLabel(
-            _("Enter the wallet's extended public key. "
-              "This allows ElectrumSV to monitor the wallet without "
-              "having access to its private keys.")
-        )
+        self._xpub_button = QRadioButton(_("Extended public key"))
+        self._addresses_button = QRadioButton(_("Addresses"))
+        self._xpub_button.setChecked(True)
+
+        self._xpub_button.clicked.connect(self._on_import_type_changed)
+        self._addresses_button.clicked.connect(self._on_import_type_changed)
+
+        self._label = QLabel()
         self._label.setWordWrap(True)
 
-        self._key_edit = QLineEdit()
-        self._key_edit.setPlaceholderText(_("Extended public key"))
-        self._key_edit.textChanged.connect(self._on_key_changed)
+        self._key_edit = QTextEdit()
+        self._key_edit.setPlaceholderText(_("Paste extended public key here"))
+        self._key_edit.setMinimumHeight(90)
+        self._key_edit.setMaximumHeight(110)
+        self._key_edit.textChanged.connect(
+            lambda: self._on_key_changed(self._key_edit.toPlainText())
+        )
+
+        self._addresses_edit = QTextEdit()
+        self._addresses_edit.setAcceptRichText(False)
+        self._addresses_edit.setWordWrapMode(
+            QTextOption.WrapAtWordBoundaryOrAnywhere
+        )
+        self._addresses_edit.setTabChangesFocus(True)
+        self._addresses_edit.setPlaceholderText(
+            _("Enter one or more addresses, separated by spaces or new lines")
+        )
+        self._addresses_edit.textChanged.connect(self._on_addresses_changed)
+
         self._qr_button = QPushButton(_("Scan QR"))
         self._qr_button.clicked.connect(self._on_scan_qr)
 
@@ -573,22 +593,49 @@ class WatchOnlyAccountPage(QWizardPage):
         self._status_label.setWordWrap(True)
 
         layout = QVBoxLayout()
-        layout.addWidget(self._label)
+        layout.addWidget(self._xpub_button)
+        layout.addWidget(self._addresses_button)
         layout.addSpacing(10)
+        layout.addWidget(self._label)
         layout.addWidget(self._key_edit)
+        layout.addWidget(self._addresses_edit)
         layout.addWidget(self._qr_button)
         layout.addWidget(self._status_label)
         layout.addStretch(1)
         self.setLayout(layout)
 
+        self._on_import_type_changed()
+
+    def _on_import_type_changed(self) -> None:
+        use_xpub = self._xpub_button.isChecked()
+
+        self._key_edit.setVisible(use_xpub)
+        self._addresses_edit.setVisible(not use_xpub)
+
+        if use_xpub:
+            self._label.setText(
+                _("Enter the wallet's extended public key. "
+                  "This allows ElectrumSV to monitor the wallet without "
+                  "having access to its private keys.")
+            )
+        else:
+            self._label.setText(
+                _("Enter one or more public addresses to monitor. "
+                  "You can separate addresses using spaces or new lines.")
+            )
+
+        self._status_label.clear()
+        self.completeChanged.emit()
 
     def _on_scan_qr(self) -> None:
         scanner = ScanQRTextEdit()
         data = scanner.qr_input()
 
         if data:
-            self._key_edit.setText(data.strip())
-
+            if self._xpub_button.isChecked():
+                self._key_edit.setText(data.strip())
+            else:
+                self._addresses_edit.setPlainText(data.strip())
 
     def _on_key_changed(self, text: str) -> None:
         text = text.strip()
@@ -614,52 +661,117 @@ class WatchOnlyAccountPage(QWizardPage):
 
         self.completeChanged.emit()
 
-    def isComplete(self) -> bool:
-        text = self._key_edit.text().strip()
+    def _get_addresses(self):
+        text = self._addresses_edit.toPlainText().strip()
+
+        addresses = set()
+        if not text:
+            return addresses, False
+
+        all_valid = True
+
+        for word in text.split():
+            try:
+                address = Address.from_string(word, Net.COIN)
+                if isinstance(address, P2SH_Address):
+                    raise ValueError("P2SH not supported")
+            except (Base58Error, ValueError):
+                all_valid = False
+            else:
+                addresses.add(word)
+
+        return addresses, all_valid and bool(addresses)
+
+    def _on_addresses_changed(self) -> None:
+        text = self._addresses_edit.toPlainText().strip()
 
         if not text:
-            return False
+            self._status_label.setText("")
+        else:
+            addresses, all_valid = self._get_addresses()
 
-        try:
-            key = bip32_key_from_string(text)
-        except (Base58Error, ValueError):
-            return False
+            if all_valid:
+                self._status_label.setText(
+                    _("Valid addresses: {}").format(len(addresses))
+                )
+            else:
+                self._status_label.setText(
+                    _("One or more entries are invalid or unsupported.")
+                )
 
-        return not isinstance(key, PrivateKey)
+        self.completeChanged.emit()
+
+    def isComplete(self) -> bool:
+        if self._xpub_button.isChecked():
+            text = self._key_edit.toPlainText().strip()
+
+            if not text:
+                return False
+
+            try:
+                key = bip32_key_from_string(text)
+            except (Base58Error, ValueError):
+                return False
+
+            return not isinstance(key, PrivateKey)
+
+        addresses, all_valid = self._get_addresses()
+        return all_valid
 
     def validatePage(self) -> bool:
-        text = self._key_edit.text().strip()
-
-        try:
-            key = bip32_key_from_string(text)
-        except (Base58Error, ValueError):
-            return False
-
-        if isinstance(key, PrivateKey):
-            return False
-
-        keystore = instantiate_keystore_from_text(
-            KeystoreTextType.EXTENDED_PUBLIC_KEY,
-            text,
-            None,
-        )
-
         wizard: AccountWizard = self.wizard()
-        return wizard.set_keystore_result(ResultType.IMPORTED, keystore)
+
+        if self._xpub_button.isChecked():
+            text = self._key_edit.toPlainText().strip()
+
+            try:
+                key = bip32_key_from_string(text)
+            except (Base58Error, ValueError):
+                return False
+
+            if isinstance(key, PrivateKey):
+                return False
+
+            keystore = instantiate_keystore_from_text(
+                KeystoreTextType.EXTENDED_PUBLIC_KEY,
+                text,
+                None,
+            )
+
+            return wizard.set_keystore_result(ResultType.IMPORTED, keystore)
+
+        addresses, all_valid = self._get_addresses()
+
+        if not all_valid:
+            return False
+
+        if not wizard.set_text_entry_account_result(
+                ResultType.IMPORTED,
+                KeystoreTextType.ADDRESSES,
+                ScriptType.NONE,
+                addresses,
+                ""):
+            wizard._main_window.show_error(
+                _("Nothing was imported because all of the addresses are "
+                  "already present in this wallet.")
+            )
+            return False
+
+        return True
 
     def nextId(self) -> int:
         return -1
 
     def on_enter(self) -> None:
         self._key_edit.clear()
+        self._addresses_edit.clear()
+        self._xpub_button.setChecked(True)
+        self._on_import_type_changed()
         self._status_label.clear()
         self.completeChanged.emit()
 
     def on_leave(self) -> None:
         pass
-
-
-
 
 
 class ImportWalletTextPage(QWizardPage):
@@ -774,14 +886,21 @@ class ImportWalletTextPage(QWizardPage):
 
         self._on_match_type_selected(self._checked_match_type)
 
+
     def _on_match_type_selected(self, match_type: Optional[KeystoreTextType]) -> None:
         self._checked_match_type = match_type
 
         button = self.wizard().button(QWizard.CustomButton1)
         button.setEnabled(self._checked_match_type is not None and \
-            self._checked_match_type not in { KeystoreTextType.ADDRESSES,
-                KeystoreTextType.PRIVATE_KEYS, KeystoreTextType.ELECTRUM_OLD_SEED_WORDS })
+            self._checked_match_type not in {
+                KeystoreTextType.ADDRESSES,
+                KeystoreTextType.PRIVATE_KEYS,
+                KeystoreTextType.ELECTRUM_OLD_SEED_WORDS,
+                KeystoreTextType.EXTENDED_PUBLIC_KEY,
+                KeystoreTextType.EXTENDED_PRIVATE_KEY,
+            })
         self.completeChanged.emit()
+
 
     def _on_scan_qr(self) -> None:
         scanner = ScanQRTextEdit()

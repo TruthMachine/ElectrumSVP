@@ -297,14 +297,14 @@ class PayeeBadge(QWidget):
 
         if is_interactive:
             view_action = QAction("View", self)
-            view_action.setIcon(read_QIcon("icons8-about.svg"))
+            view_action.setIcon(read_QIcon("icons8-about.png"))
             view_action.setShortcut("Return")
             view_action.setShortcutVisibleInContextMenu(True)
             self.view_action = view_action
             # view_action.triggered.connect(self._action_view)
 
             clear_action = QAction("Clear", self)
-            clear_action.setIcon(read_QIcon("icons8-delete.svg"))
+            clear_action.setIcon(read_QIcon("icons8-delete.png"))
             clear_action.setShortcut(Qt.Key_Delete)
             clear_action.setShortcutVisibleInContextMenu(True)
             self.clear_action = clear_action

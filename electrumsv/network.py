@@ -41,9 +41,9 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING, Tuple
 
 import certifi
 from aiorpcx import (
-    connect_rs, RPCSession, Notification, BatchError, RPCError, CancelledError, SOCKSError,
+    connect_rs, RPCSession, Request, Notification, BatchError, RPCError, CancelledError, SOCKSError,
     TaskTimeout, TaskGroup, handler_invocation, sleep, ignore_after, timeout_after,
-    SOCKS4a, SOCKS5, SOCKSProxy, SOCKSUserAuth, NewlineFramer
+    SOCKS4a, SOCKS5, SOCKSProxy, SOCKSUserAuth, NewlineFramer, ReplyAndDisconnect
 )
 from bitcoinx import (
     MissingHeader, IncorrectBits, InsufficientPoW, hex_str_to_hash, hash_to_hex_str,
@@ -56,7 +56,15 @@ from bitcoinx import (
 
 from .app_state import app_state
 from .bitcoin import scripthash_hex
-from .constants import ScriptType, TxFlags
+from .decoy_collector import DecoyCollector
+from .decoy_manager import DecoyManager
+from .constants import (
+    AccountType,
+    CHANGE_SUBPATH,
+    RECEIVING_SUBPATH,
+    ScriptType,
+    TxFlags,
+)
 from .i18n import _
 from .logs import logs
 from .transaction import Transaction
@@ -67,7 +75,7 @@ import json
 from typing import Union
 from electrumsv.headers_storage import PersistentHeaders
 from bitcoinx.headers import deserialized_header, Headers, Header, Chain, Network
-from electrumsv.app_state import app_state
+
 
 import logging
 
@@ -96,6 +104,7 @@ if TYPE_CHECKING:
 logger = logs.get_logger("network")
 
 HEADER_SIZE = 80
+DECOY_SUBSCRIPTION_COUNT = 20
 ONE_MINUTE = 60
 ONE_DAY = 24 * 3600
 HEADERS_SUBSCRIBE = 'blockchain.headers.subscribe'
@@ -296,6 +305,10 @@ class SVServer:
     def _sslc(self):
         if self.protocol != 's':
             return None
+
+        if app_state.config.get('verify_tls_certificates', False):
+            return ssl.create_default_context(cafile=certifi.where())
+
         return ssl.SSLContext(ssl.PROTOCOL_TLS)
 
     def _connector(self, session_factory, proxy):
@@ -326,6 +339,7 @@ class SVServer:
         result.state = state
         return result
 
+
     async def connect(self, network, n):
         """Connect to server with automatic retry."""
         logger = self._logger(n)
@@ -334,24 +348,44 @@ class SVServer:
         self.state.last_try = time.time()
         session_factory = partial(SVSession, network, self, logger)
 
-        # Exponential backoff retry
-        for attempt in range(6):  # ~1 minute total retries
+        for attempt in range(6):
             try:
                 async with self._connector(session_factory, proxy=network.proxy) as session:
                     try:
                         await session.run()
-                        break  # success
+                        break
                     except DisconnectSessionError as error:
                         await session.disconnect(str(error), blacklist=error.blacklist)
                     except (RPCError, BatchError, TaskTimeout) as error:
+                        error_text = str(error).lower()
                         await session.disconnect(str(error))
+
+                        if 'excessive resource usage' in error_text:
+                            self.state.retry_delay = min(
+                                300, max(30, self.state.retry_delay * 2)
+                            )
+                            self.state.last_try = time.time()
+                            logger.warning(
+                                f'server rejected requests due to excessive resource '
+                                f'usage; retrying in {self.state.retry_delay} seconds'
+                            )
+                            return
             except (OSError, ssl.SSLError, SOCKSError) as e:
-                logger.warning(f'Connection attempt {attempt+1} failed: {e}')
+                logger.debug(f'Connection attempt {attempt+1} failed: {e}')
                 await sleep(10)
         else:
-            logger.error('All connection attempts failed')
+            self.state.retry_delay = min(
+                300, max(30, self.state.retry_delay * 2)
+            )
+            self.state.last_try = time.time()
+
+            logger.warning(
+                f'all connection attempts failed; '
+                f'retrying in {self.state.retry_delay} seconds'
+            )
 
         logger.info('disconnected')
+
 
     def protocol_text(self):
         return 'SSL' if self.protocol == 's' else 'TCP'
@@ -433,6 +467,7 @@ class SVSession(RPCSession):
     def __init__(self, network, server, logger, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._handlers = {}
+        self._decoy_hashes = set()
         self._network = network
         self._closed_event = app_state.async_.event()
         # These attributes are intended to part of the external API
@@ -441,7 +476,29 @@ class SVSession(RPCSession):
         self.server = server
         self.tip = None
         self.ptuple = (0, )
+        self.server_features = {}
+        self.history_pages_supported = False
+        self._history_pages_diagnostic_done = False
         self.network = network
+
+
+    # Override RPCSession's estimator: outgoing concurrency is limited per
+    # message/batch, not per individual RPC request within a batch. Record
+    # one timing sample per completed message so large batches do not
+    # artificially inflate the concurrency target.
+    async def _send_concurrent(self, message, future, request_count):
+        '''Send one RPC message and measure its round-trip time.'''
+        async with self._outgoing_concurrency:
+            send_time = await self._send_message(message)
+            try:
+                async with timeout_after(self.sent_request_timeout):
+                    return await future
+            finally:
+                time_taken = max(0, time.time() - send_time)
+                self._req_times.append(time_taken)
+
+                if len(self._req_times) >= self.recalibrate_count:
+                    self._recalc_concurrency()
 
 
     @property
@@ -661,13 +718,6 @@ class SVSession(RPCSession):
                         f"stored={stored_header.prev_hash.hex()}"
                     )
 
-                self.logger.debug(
-                    "CONNECTED HEADER"
-                    "\n  height : %d"
-                    "\n  hash   : %s",
-                    height,
-                    stored_header.hash.hex(),
-                )
 
             except Exception:
                 self.logger.exception(
@@ -753,6 +803,50 @@ class SVSession(RPCSession):
             assert PROTOCOL_MIN <= self.ptuple <= PROTOCOL_MAX
         except (AssertionError, ValueError) as e:
             raise DisconnectSessionError(f'{method} failed: {e}', blacklist=True)
+
+
+    async def _send_request_with_timeout(self, method, args=(), timeout=300):
+        '''Send one RPC request using a custom response timeout.'''
+        message, future = self.connection.send_request(Request(method, args))
+
+        async with self._outgoing_concurrency:
+            send_time = await self._send_message(message)
+            try:
+                async with timeout_after(timeout):
+                    return await future
+            finally:
+                time_taken = max(0, time.time() - send_time)
+                self._req_times.append(time_taken)
+
+                if len(self._req_times) >= self.recalibrate_count:
+                    self._recalc_concurrency()
+
+
+
+    async def _negotiate_features(self):
+        '''Detect optional server extensions.'''
+        try:
+            features = await self.send_request('server.features', [])
+        except (RPCError, TaskTimeout) as e:
+            self.logger.debug(f'server.features unavailable: {e}')
+            return
+
+        if not isinstance(features, dict):
+            self.logger.warning('server.features returned an unexpected response')
+            return
+
+        self.server_features = features
+        extensions = features.get('extensions', {})
+
+        self.history_pages_supported = (
+            isinstance(extensions, dict) and
+            bool(extensions.get('history_pages'))
+        )
+
+        self.logger.info(
+            f'history pagination supported: {self.history_pages_supported}'
+        )
+
 
     async def _get_checkpoint_headers(self):
         '''Raises: RPCError, TaskTimeout'''
@@ -987,8 +1081,12 @@ class SVSession(RPCSession):
                 bytes.fromhex(raw_header), height
             )
             await self._catch_up_to_tip_throttled(tip_obj)
+        except DisconnectSessionError:
+            raise
+
         except Exception as e:
-            self.logger.warning(f"Catch-up to tip at height {height:,d} failed: {e}")
+            self.logger.warning(f"Error during header subscription: {e}")
+
 
         # Always update tip and chain after catch-up
         longest = app_state.headers.longest_chain()
@@ -1018,6 +1116,15 @@ class SVSession(RPCSession):
                 tip.raw.hex(),
             )
             await done_event.wait()
+
+            local_tip_height = app_state.headers.tip.height
+
+            if local_tip_height < tip.height:
+                raise DisconnectSessionError(
+                    f"Another session failed to catch up headers: "
+                    f"local tip={local_tip_height}, "
+                    f"required tip={tip.height}"
+                )
         else:
             self.logger.warning(
                 "CREATED throttle entry for %s",
@@ -1071,19 +1178,23 @@ class SVSession(RPCSession):
                 chunk_size,
             )
 
-            self.logger.debug(
-                "request returned last_height = %d",
-                last_height,
-            )
-
             new_tip = headers_obj.tip.height
 
-            self.logger.warning(
-                "headers_obj.tip.height now = %d",
+            self.logger.debug(
+                "Header chunk returned last_height=%d; actual local tip=%d",
+                last_height,
                 new_tip,
             )
 
-            local_tip_height = last_height
+            if new_tip <= local_tip_height:
+                raise DisconnectSessionError(
+                    f"Header catch-up made no progress: "
+                    f"local tip={local_tip_height}, "
+                    f"remote tip={remote_tip_height}, "
+                    f"requested {local_tip_height + 1}-{local_tip_height + chunk_size}"
+                )
+
+            local_tip_height = new_tip
 
         self.logger.warning(
             "========== CATCH UP END =========="
@@ -1093,52 +1204,80 @@ class SVSession(RPCSession):
 
 
 
-    async def _subscribe_to_script_hash(self, script_hash: str) -> None:
+
+    async def _subscribe_to_script_hash(self, script_hash: str) -> bool:
         '''Subscribe to a script hash, retrying temporary server failures.'''
+
         for attempt in range(3):
+            await self._network._wait_for_rate_limit()
+
             try:
                 status = await self.send_request(
                     SCRIPTHASH_SUBSCRIBE, [script_hash]
                 )
                 await self._on_queue_status_changed(script_hash, status)
-                return
+                return True
+
             except (TaskTimeout, RPCError) as e:
+                if "rate limit exceeded" in str(e).lower():
+                    self._network._record_rate_limit(self)
+                    await self._network._wait_for_rate_limit()
+                elif attempt < 2:
+                    await sleep(2)
+
                 if attempt == 2:
-                    logger.warning(
+                    self.logger.warning(
                         f'failed to subscribe to script hash {script_hash} '
                         f'after 3 attempts: {e}'
                     )
-                    return
+                    return False
 
-                logger.warning(
+                self.logger.warning(
                     f'script hash subscription failed for {script_hash}; '
                     f'retrying ({attempt + 1}/3): {e}'
                 )
-                await sleep(2)
+
+        return False
 
 
+
+    async def subscribe_to_decoys(self, script_hashes):
+        """Subscribe to decoy hashes without queueing wallet status updates."""
+        self._handlers[SCRIPTHASH_SUBSCRIBE] = self._on_queue_status_changed
+
+        # Do not subscribe to hashes already registered by the wallet.
+        wallet_hashes = set(self._keyinstance_map)
+        decoy_hashes = [
+            script_hash for script_hash in script_hashes
+            if script_hash not in wallet_hashes
+        ]
+
+        for index, script_hash in enumerate(decoy_hashes):
+            self._decoy_hashes.add(script_hash)
+
+            try:
+                await self.send_request(
+                    SCRIPTHASH_SUBSCRIBE, [script_hash]
+                )
+
+            except (TaskTimeout, RPCError) as e:
+                self.logger.warning(
+                    f'failed to subscribe to decoy script hash '
+                    f'{script_hash}: {e}'
+                )
+
+            if index < len(decoy_hashes) - 1:
+                await sleep(0.5)
 
 
     async def _unsubscribe_from_script_hash(self, script_hash: str) -> bool:
         return await self.send_request(SCRIPTHASH_UNSUBSCRIBE, [script_hash])
 
-    async def _on_status_changed(self, script_hash: str, status: str) -> None:
-        keydata = self._keyinstance_map.get(script_hash)
-        if keydata is None:
-            self.logger.error(f'received status notification for unsubscribed {script_hash}')
-            return
-        keyinstance_id, script_type = keydata
-
-        # Accounts needing a notification.
-        accounts = [account for account, subs in self._subs_by_account.items()
-            if script_hash in subs and
-            _history_status(account.get_key_history(keyinstance_id, script_type)) != status]
-        if not accounts:
-            return
-
-        # Status has changed; get history
-        result = await self.request_history(script_hash)
-        self.logger.debug(f'received history of {keyinstance_id} length {len(result)}')
+    async def _process_history_result(self, script_hash: str, status: str,
+            keyinstance_id: int, script_type: ScriptType, accounts, result) -> None:
+        self.logger.debug(
+            f'received history of {keyinstance_id} length {len(result)}'
+        )
         try:
             history = [(item['tx_hash'], item['height']) for item in result]
             tx_fees = {item['tx_hash']: item['fee'] for item in result if 'fee' in item}
@@ -1157,11 +1296,176 @@ class SVSession(RPCSession):
                 f'history status mismatch {hstatus} vs {status} for {keyinstance_id}')
 
         for account in accounts:
-            if history != account.get_key_history(keyinstance_id, script_type):
-                self.logger.debug("_on_status_changed new=%s old=%s", history,
-                    account.get_key_history(keyinstance_id, script_type))
+            old_history = account.get_key_history(keyinstance_id, script_type)
+
+            if history != old_history:
+                self.logger.debug(
+                    "history changed for keyinstance %d: new=%d old=%d",
+                    keyinstance_id, len(history), len(old_history)
+                )
 
             await account.set_key_history(keyinstance_id, script_type, history, tx_fees)
+
+
+    def _prepare_history_update(self, script_hash: str, status: str):
+        """Return the key and accounts needing updated history, or None."""
+        keydata = self._keyinstance_map.get(script_hash)
+        if keydata is None:
+            self.logger.error(
+                f'received status notification for unsubscribed {script_hash}'
+            )
+            return None
+
+        keyinstance_id, script_type = keydata
+
+        accounts = [
+            account for account, subs in self._subs_by_account.items()
+            if script_hash in subs and
+            _history_status(
+                account.get_key_history(keyinstance_id, script_type)
+            ) != status
+        ]
+
+        if not accounts:
+            return None
+
+        return keyinstance_id, script_type, accounts
+
+
+    def _record_history_timeouts(self, count: int) -> None:
+        """Aggregate history request timeout messages."""
+        now = time.monotonic()
+        self._history_timeout_count = getattr(
+            self, '_history_timeout_count', 0
+        ) + count
+        last_log = getattr(self, '_history_timeout_last_log', 0)
+
+        if now - last_log >= 30:
+            count = self._history_timeout_count
+            self._history_timeout_count = 0
+            self._history_timeout_last_log = now
+
+            self.logger.warning(
+                'Script history requests timed out: %d in the last '
+                'reporting interval',
+                count
+            )
+
+
+
+    async def _process_status_batch(self, notifications) -> None:
+        """Fetch and process history for a batch of status notifications."""
+        # Keep only the latest notification for each script hash.
+        latest_notifications = {}
+        for script_hash, status in notifications:
+            latest_notifications[script_hash] = status
+
+        notifications = list(latest_notifications.items())
+
+        prepared_items = []
+
+        for script_hash, status in notifications:
+            prepared = self._prepare_history_update(script_hash, status)
+            if prepared is not None:
+                keyinstance_id, script_type, accounts = prepared
+                prepared_items.append((
+                    script_hash, status, keyinstance_id, script_type, accounts
+                ))
+
+        if not prepared_items:
+            return
+
+        try:
+            async with self.send_batch() as batch:
+                for script_hash, status, keyinstance_id, script_type, accounts \
+                        in prepared_items:
+
+                    if self.history_pages_supported:
+                        batch.add_request(
+                            'blockchain.scripthash.get_history_page',
+                            [script_hash, 0, 200]
+                        )
+                    else:
+                        batch.add_request(
+                            SCRIPTHASH_HISTORY, [script_hash]
+                        )
+
+        except TaskTimeout:
+            self._record_history_timeouts(len(prepared_items))
+            return
+
+        results = batch.results
+
+        if len(results) != len(prepared_items):
+            raise DisconnectSessionError(
+                f'history batch returned {len(results)} results for '
+                f'{len(prepared_items)} requests'
+            )
+
+        # Limit the number of script histories being paginated concurrently.
+        history_semaphore = asyncio.Semaphore(5)
+
+        async def process_history_item(item, result):
+            script_hash, status, keyinstance_id, script_type, accounts = item
+
+            if isinstance(result, Exception):
+                try:
+                    async with history_semaphore:
+                        result = await self.request_history(script_hash)
+                except TaskTimeout:
+                    self._record_history_timeouts(1)
+                    return
+
+            elif self.history_pages_supported:
+                try:
+                    async with history_semaphore:
+                        result = await self._complete_history_pages(
+                            script_hash, result
+                        )
+                except TaskTimeout:
+                    self._record_history_timeouts(1)
+                    return
+                except RPCError as e:
+                    self.logger.warning(
+                        f'history pagination failed for {script_hash}: {e}'
+                    )
+                    return
+
+            await self._process_history_result(
+                script_hash, status, keyinstance_id, script_type, accounts,
+                result
+            )
+
+        if self.history_pages_supported:
+            await asyncio.gather(*(
+                process_history_item(item, result)
+                for item, result in zip(prepared_items, results)
+            ))
+        else:
+            for item, result in zip(prepared_items, results):
+                await process_history_item(item, result)
+
+
+
+
+    async def _on_status_changed(self, script_hash: str, status: str) -> None:
+        prepared = self._prepare_history_update(script_hash, status)
+        if prepared is None:
+            return
+
+        keyinstance_id, script_type, accounts = prepared
+
+        # Status has changed; get history.
+        try:
+            result = await self.request_history(script_hash)
+        except TaskTimeout:
+            self._record_history_timeouts(1)
+            return
+
+        await self._process_history_result(
+            script_hash, status, keyinstance_id, script_type, accounts, result
+        )
+
 
     async def _main_server_batch(self):
         '''Raises: DisconnectSessionError, BatchError, TaskTimeout'''
@@ -1253,18 +1557,17 @@ class SVSession(RPCSession):
 
 
 
-
-
-
-
-
     async def handle_request(self, request):
         if isinstance(request, Notification):
             handler = self._handlers.get(request.method)
         else:
             handler = None
-        coro = handler_invocation(handler, request)()
-        return await coro
+
+        try:
+            coro = handler_invocation(handler, request)()
+            return await coro
+        except DisconnectSessionError as e:
+            raise ReplyAndDisconnect(e)
 
     async def connection_lost(self):
         await super().connection_lost()
@@ -1289,6 +1592,8 @@ class SVSession(RPCSession):
         '''
         # Negotiate the protocol before doing anything else
         await self._negotiate_protocol()
+        await self._negotiate_features()
+
         # Checkpoint headers are essential to attempting tip connection
         await self._get_checkpoint_headers()
         # Then subscribe headers and connect the server's tip
@@ -1343,41 +1648,350 @@ class SVSession(RPCSession):
         '''Raises: RPCError, TaskTimeout'''
         return await self.send_request(REQUEST_MERKLE_PROOF, args)
 
+    async def _complete_history_pages(self, script_hash, first_page):
+        '''Fetch and validate all pages of a script history.'''
+
+        def invalid_page(message):
+            raise DisconnectSessionError(
+                f'invalid paginated history for {script_hash}: {message}'
+            )
+
+        if not isinstance(first_page, dict):
+            invalid_page('first page is not a dictionary')
+
+        try:
+            page_number = first_page['page']
+            page_size = first_page['page_size']
+            total = first_page['total']
+            total_pages = first_page['total_pages']
+            history = first_page['history']
+        except KeyError as e:
+            invalid_page(f'missing field {e}')
+
+        if not all(type(value) is int for value in (
+            page_number, page_size, total, total_pages
+        )):
+            invalid_page('page metadata contains non-integer values')
+
+        if page_number != 0:
+            invalid_page(f'expected page 0, received {page_number}')
+
+        if page_size <= 0 or total < 0 or total_pages < 0:
+            invalid_page('invalid page size or history count')
+
+        if not isinstance(history, list):
+            invalid_page('history is not a list')
+
+        expected_pages = (
+            (total + page_size - 1) // page_size if total else 0
+        )
+
+        if total_pages != expected_pages:
+            invalid_page(
+                f'expected {expected_pages} pages, server reported {total_pages}'
+            )
+
+        if len(history) > page_size:
+            invalid_page('first page exceeds the reported page size')
+
+        results = list(history)
+
+        for page_number in range(1, total_pages):
+            page_result = await self._send_request_with_timeout(
+                'blockchain.scripthash.get_history_page',
+                [script_hash, page_number, page_size],
+                timeout=300
+            )
+
+            if not isinstance(page_result, dict):
+                invalid_page(f'page {page_number} is not a dictionary')
+
+            try:
+                returned_page = page_result['page']
+                returned_size = page_result['page_size']
+                returned_total = page_result['total']
+                returned_pages = page_result['total_pages']
+                page_history = page_result['history']
+            except KeyError as e:
+                invalid_page(f'page {page_number} missing field {e}')
+
+            if not all(type(value) is int for value in (
+                returned_page, returned_size, returned_total, returned_pages
+            )):
+                invalid_page(f'page {page_number} has invalid metadata')
+
+            if returned_page != page_number:
+                invalid_page(
+                    f'expected page {page_number}, received {returned_page}'
+                )
+
+            if (
+                returned_size != page_size or
+                returned_total != total or
+                returned_pages != total_pages
+            ):
+                invalid_page(f'page {page_number} metadata changed')
+
+            if not isinstance(page_history, list):
+                invalid_page(f'page {page_number} history is not a list')
+
+            if len(page_history) > page_size:
+                invalid_page(f'page {page_number} exceeds page size')
+
+            results.extend(page_history)
+
+        if len(results) != total:
+            invalid_page(
+                f'expected {total} history entries, received {len(results)}'
+            )
+
+        return results
+
+
     async def request_history(self, script_hash):
         '''Raises: RPCError, TaskTimeout'''
-        return await self.send_request(SCRIPTHASH_HISTORY, [script_hash])
+
+        if not self.history_pages_supported:
+            return await self.send_request(SCRIPTHASH_HISTORY, [script_hash])
+
+        first_page = await self._send_request_with_timeout(
+            'blockchain.scripthash.get_history_page',
+            [script_hash, 0, 200],
+            timeout=300
+        )
+
+        return await self._complete_history_pages(script_hash, first_page)
+
 
     async def _on_queue_status_changed(self, script_hash: str, status: str) -> None:
+        if (
+            script_hash in self._decoy_hashes
+            and script_hash not in self._keyinstance_map
+        ):
+            return
+
         item = (script_hash, status)
         self._network._on_status_queue.put_nowait(item)
 
-    async def subscribe_to_triples(self, account: 'AbstractAccount', triples) -> None:
-        '''triples is an iterable of (keyinstance_id, script_type, script_hash) triples.
 
-        Raises: RPCError, TaskTimeout'''
-        # Set notification handler
+
+    async def subscribe_to_triples(self, account: 'AbstractAccount', triples) -> None:
+        '''Subscribe to script hashes using progressive batch fallback.'''
+
+        batch_sizes = (
+            500, 400, 300, 250, 100, 50, 10
+        )
+
+        # Remember the effective batch size for this session.
+        starting_batch_size = getattr(
+            self, '_subscription_batch_size', batch_sizes[0]
+        )
+
+        try:
+            starting_index = batch_sizes.index(starting_batch_size)
+        except ValueError:
+            starting_index = len(batch_sizes)
+        self.logger.info(
+            f'starting subscription batches at '
+            f'{starting_batch_size} requests'
+        )
+        max_rate_limit_retries = 3
+
+        triples = list(triples)
+
         self._handlers[SCRIPTHASH_SUBSCRIBE] = self._on_queue_status_changed
+
         if account not in self._subs_by_account:
             self._subs_by_account[account] = []
-        # Take reference so account can be unsubscribed asynchronously without conflict
-        subs = self._subs_by_account[account]
-        async with TaskGroup() as group:
-            for keyinstance_id, script_type, script_hash in triples:
-                subs.append(script_hash)
-                # Send request even if already subscribed, as our user expects a response
-                # to trigger other actions and won't get one if we swallow it.
-                self._keyinstance_map[script_hash] = keyinstance_id, script_type
-                await group.spawn(self._subscribe_to_script_hash(script_hash))
 
-            # ensure GUI doesn't keep showing synchronizing...(100/101) when there are only 100 subs
-            account.request_count += len(set(triples) - set(subs))
+        subs = self._subs_by_account[account]
+
+        # Register all subscriptions before sending requests.
+        for keyinstance_id, script_type, script_hash in triples:
+            subs.append(script_hash)
+            self._keyinstance_map[script_hash] = keyinstance_id, script_type
+
+        account.request_count += len(triples)
+        account._wallet.progress_event.set()
+
+        async def mark_response():
+            account.response_count += 1
             account._wallet.progress_event.set()
 
-            while await group.next_done():
-                account.response_count += 1
-                account._wallet.progress_event.set()
+        async def process_chunk(chunk):
+            '''Attempt a batch and return subscriptions still needing retry.'''
 
-        assert len(set(subs)) == len(subs), "account subscribed to the same keys twice"
+            pending = list(chunk)
+            rate_limit_retries = 0
+
+            while pending:
+                await self._network._wait_for_rate_limit()
+
+                try:
+                    async with self.send_batch() as batch:
+                        for keyinstance_id, script_type, script_hash in pending:
+                            batch.add_request(
+                                SCRIPTHASH_SUBSCRIBE, [script_hash]
+                            )
+
+                    results = batch.results
+
+                except (TaskTimeout, RPCError) as e:
+                    if "rate limit exceeded" in str(e).lower():
+                        self._network._record_rate_limit(self)
+
+                        if rate_limit_retries < max_rate_limit_retries:
+                            rate_limit_retries += 1
+                            self.logger.warning(
+                                f'subscription batch rate-limited; '
+                                f'waiting before retry '
+                                f'({rate_limit_retries}/'
+                                f'{max_rate_limit_retries})'
+                            )
+                            await self._network._wait_for_rate_limit()
+                            continue
+
+                    self.logger.warning(
+                        f'subscription batch failed '
+                        f'({len(pending)} requests): {e}'
+                    )
+                    return pending
+
+                if len(results) != len(pending):
+                    self.logger.warning(
+                        f'subscription batch returned {len(results)} results '
+                        f'for {len(pending)} requests'
+                    )
+                    return pending
+
+                failed_items = []
+                rate_limited_items = []
+
+                for item, result in zip(pending, results):
+                    keyinstance_id, script_type, script_hash = item
+
+                    if isinstance(result, Exception):
+                        if "rate limit exceeded" in str(result).lower():
+                            rate_limited_items.append(item)
+                        else:
+                            failed_items.append(item)
+
+                        continue
+
+                    await self._on_queue_status_changed(script_hash, result)
+                    await mark_response()
+
+                if not rate_limited_items:
+                    return failed_items
+
+                self._network._record_rate_limit(self)
+
+                if rate_limit_retries >= max_rate_limit_retries:
+                    self.logger.warning(
+                        f'{len(rate_limited_items)} subscriptions remained '
+                        f'rate-limited after {max_rate_limit_retries} retries'
+                    )
+                    return failed_items + rate_limited_items
+
+                rate_limit_retries += 1
+
+                self.logger.warning(
+                    f'{len(rate_limited_items)} subscriptions were '
+                    f'rate-limited; retrying after cooldown '
+                    f'({rate_limit_retries}/{max_rate_limit_retries})'
+                )
+
+                pending = rate_limited_items
+
+            return []
+
+        # Progressively reduce batch size after the first failed chunk.
+        pending = triples
+        last_attempted_batch_size = None
+
+        for batch_size in batch_sizes[starting_index:]:
+            if not pending:
+                break
+
+            # Skip sizes that would still send the entire remaining
+            # workload as one unchanged batch.
+            if (last_attempted_batch_size is not None and
+                    batch_size >= len(pending)):
+                continue
+
+            self.logger.info(
+                f'processing {len(pending)} subscriptions '
+                f'in batches of {batch_size}'
+            )
+
+            remaining = []
+
+            for start in range(0, len(pending), batch_size):
+                chunk = pending[start:start + batch_size]
+                failed_items = await process_chunk(chunk)
+
+                if failed_items:
+                    # Retain failed subscriptions and all chunks not
+                    # attempted at this batch size.
+                    remaining.extend(failed_items)
+                    remaining.extend(pending[start + batch_size:])
+                    break
+
+            if not remaining:
+                # This batch size successfully processed all pending items.
+                self._subscription_batch_size = batch_size
+                pending = []
+                break
+
+            pending = remaining
+            last_attempted_batch_size = batch_size
+
+
+        # Final fallback: individual subscriptions.
+        if pending:
+            self.logger.warning(
+                f'falling back to individual requests for '
+                f'{len(pending)} subscriptions'
+            )
+
+            failed_count = 0
+
+            for keyinstance_id, script_type, script_hash in pending:
+                succeeded = await self._subscribe_to_script_hash(script_hash)
+
+                if succeeded:
+                    await mark_response()
+                else:
+                    failed_count += 1
+                    self.logger.error(
+                        f'could not subscribe to script hash {script_hash}'
+                    )
+
+            if failed_count:
+                reason = (
+                    f'subscription setup incomplete: {failed_count} of '
+                    f'{len(pending)} individual subscriptions failed'
+                )
+                self.logger.error(reason)
+
+                # Do not continue with an incomplete subscription set.
+                # The account monitor will reconnect and retry active keys.
+                raise DisconnectSessionError(reason)
+
+            self._subscription_batch_size = 1
+
+            self.logger.info(
+                f'all {len(triples)} script hash subscriptions '
+                f'were acknowledged'
+            )
+
+
+        assert len(set(subs)) == len(subs), (
+            "account subscribed to the same keys twice"
+        )
+
+
+
 
     async def unsubscribe_from_pairs(self, account: 'AbstractAccount', pairs) -> None:
         '''pairs is an iterable of (keyinstance_id, script_hash) pairs.
@@ -1414,8 +2028,13 @@ class SVSession(RPCSession):
         subs = cls._subs_by_account.pop(account, None)
         if subs is None:
             return
+
+        for script_hash in subs:
+            cls._keyinstance_map.pop(script_hash, None)
+
         if not session:
             return
+
         exclusive_subs = cls._get_exclusive_set(account, subs)
         if not exclusive_subs:
             return
@@ -1453,6 +2072,27 @@ class Network(TriggeredCallbacks):
 
     def __init__(self, headers_path: str = None):
         self.logger = logging.getLogger("network")
+        # ElectrumR synchronization watchdog state.
+        self._electrumr_recovery_lock = asyncio.Lock()
+        self._electrumr_last_recovery = None
+        self.decoy_enabled = app_state.config.get(
+            'enable_decoy_subscriptions', False
+        )
+        self.decoy_manager = None
+        self.decoy_collector = None
+        self.decoy_hashes = []
+
+        if self.decoy_enabled:
+            cache_dir = os.path.join(app_state.config.path, "cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            decoy_database_path = os.path.join(
+                cache_dir, "decoy_pool.sqlite3"
+            )
+            self.decoy_manager = DecoyManager(
+                database_path=decoy_database_path
+            )
+            self.decoy_collector = DecoyCollector(self.decoy_manager)
+
         #self.deserialized_header = None
 
         TriggeredCallbacks.__init__(self)
@@ -1472,7 +2112,7 @@ class Network(TriggeredCallbacks):
                 headers = app_state.headers
             except Exception as e:
                 self.logger.warning(f"Failed to read headers file, replacing with preloaded one.")
-                            
+
                 # Remove old headers if it exists
                 if os.path.exists(headers_file):
                     try:
@@ -1505,11 +2145,16 @@ class Network(TriggeredCallbacks):
         self.main_server = None
         self.proxy = None
 
+        # Adaptive backoff when the main server rate-limits requests.
+        self._rate_limit_delay = 0
+        self._rate_limit_until = 0
+
         # --- Events ---
         self.sessions_changed_event = app_state.async_.event()
         self.check_main_chain_event = app_state.async_.event()
         self.stop_network_event = app_state.async_.event()
         self.shutdown_complete_event = app_state.async_.event()
+        self.decoy_hashes_ready_event = app_state.async_.event()
 
         # --- Jobs ---
         self.account_jobs = app_state.async_.queue()
@@ -1546,6 +2191,11 @@ class Network(TriggeredCallbacks):
                 await group.spawn(self._monitor_main_chain)
                 await group.spawn(self._monitor_accounts, group)
                 await group.spawn(self._monitor_wallets, group)
+                await group.spawn(self._monitor_on_status, group)
+
+                if self.decoy_enabled:
+                    await group.spawn(self._collect_decoys)
+                    await group.spawn(self._monitor_decoy_subscriptions)
         finally:
             self.shutdown_complete_event.set()
             app_state.config.set_key('servers', list(server for server in
@@ -1581,8 +2231,18 @@ class Network(TriggeredCallbacks):
         # auto_connect is true, or the user specifies a new one in the network dialog.
         server = self.main_server if n == 0 else None
         while True:
+            if n == 0:
+                server = self.main_server
+
             if server is self.main_server:
                 self.trigger_callback('status')
+
+                now = time.time()
+                if not server.state.is_blacklisted(now):
+                    retry_at = server.state.last_try + server.state.retry_delay
+                    if retry_at > now:
+                        await sleep(retry_at - now)
+
             else:
                 server = await self._random_server(self.main_server.protocol)
 
@@ -1596,6 +2256,7 @@ class Network(TriggeredCallbacks):
 
             if server is self.main_server:
                 await self._maybe_switch_main_server(SwitchReason.disconnected)
+
 
     async def _maybe_switch_main_server(self, reason):
         now = time.time()
@@ -1632,7 +2293,7 @@ class Network(TriggeredCallbacks):
             job, wallet = await self._wallet_jobs.get()
             if job == 'add':
                 if wallet not in tasks:
-                    tasks[wallet] = await group.spawn(self._maintain_wallet(wallet))
+                    tasks[wallet] = await group.spawn(self._supervise_wallet(wallet))
             elif job == 'remove':
                 if wallet in tasks:
                     tasks.pop(wallet).cancel()
@@ -1652,12 +2313,48 @@ class Network(TriggeredCallbacks):
             job, account = await self.account_jobs.get()
             if job == 'add':
                 if account not in account_tasks:
-                    account_tasks[account] = await group.spawn(self._maintain_account(account))
+                    account_tasks[account] = await group.spawn(self._supervise_account(account))
             elif job == 'remove':
                 if account in account_tasks:
                     account_tasks.pop(account).cancel()
             else:
                 logger.error(f'unknown account job {job}')
+
+    async def _supervise_wallet(self, wallet):
+        """Keep an individual wallet maintenance worker alive."""
+        while True:
+            try:
+                await self._maintain_wallet(wallet)
+                logger.error(
+                    "wallet maintenance task exited unexpectedly for %s; restarting",
+                    wallet
+                )
+            except CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "wallet maintenance task failed for %s; restarting",
+                    wallet
+                )
+            await sleep(3)
+
+    async def _supervise_account(self, account):
+        """Keep an individual account maintenance worker alive."""
+        while True:
+            try:
+                await self._maintain_account(account)
+                logger.error(
+                    "account maintenance task exited unexpectedly for %s; restarting",
+                    account
+                )
+            except CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "account maintenance task failed for %s; restarting",
+                    account
+                )
+            await sleep(3)
 
     async def _monitor_main_chain(self):
         main_chain = None
@@ -1685,6 +2382,11 @@ class Network(TriggeredCallbacks):
         logger.info(f'switching main server to {server}: {reason.name}')
         old_main_session = self.main_session()
         self.main_server = server
+
+        # A different server gets a fresh rate-limit history.
+        self._rate_limit_delay = 0
+        self._rate_limit_until = 0
+
         self.check_main_chain_event.set()
         main_session = self.main_session()
         # Disconnect the old main session, if any, in order to lose scripthash
@@ -1696,15 +2398,43 @@ class Network(TriggeredCallbacks):
         self.trigger_callback('status')
 
 
+    def _record_rate_limit(self, session=None):
+        """Increase the cooldown if the current main server rate-limits requests."""
+
+        # Ignore rate-limit responses from a server we have already left.
+        if session is not None and session.server is not self.main_server:
+            return
+
+        self._rate_limit_delay = min(
+            30,
+            max(2, self._rate_limit_delay * 2)
+        )
+        self._rate_limit_until = time.monotonic() + self._rate_limit_delay
+
+        self.logger.warning(
+            "Main server rate-limited requests; backing off for %d seconds",
+            self._rate_limit_delay
+        )
+
+    async def _wait_for_rate_limit(self):
+        """Wait until the current server's rate-limit cooldown expires."""
+        while True:
+            remaining = self._rate_limit_until - time.monotonic()
+            if remaining <= 0:
+                return
+
+            await asyncio.sleep(min(remaining, 1.0))
+
+
     def _read_config(self):
         # Remove obsolete key
         app_state.config.set_key('server_blacklist', None)
 
         # Priority server list (user-defined)
         priority_servers = [
-            ('electrumx.gorillapool.io', {'s': '50002'}), 
+            ('electrumx.gorillapool.io', {'s': '50002'}),
             ('sv.electrumr.sv', {'s': '50002'}),
-            ('sv2.electrumr.sv', {'s': '50002'}),           
+            ('sv2.electrumr.sv', {'s': '50002'}),
             #('electrum.api.sv', {'s': '50002'}),
             #('neptune.api.sv', {'s': '50002'}),
             #('alpha-esv.api.sv', {'s': '50002'}),
@@ -1754,42 +2484,226 @@ class Network(TriggeredCallbacks):
         return main_server, proxy
 
 
+
+
     async def _request_transactions(self, wallet, missing_hashes: List[bytes]) -> bool:
         wallet.request_count += len(missing_hashes)
         wallet.progress_event.set()
         had_timeout = False
-        session = await self._main_session()
-        session.logger.debug(f'requesting {len(missing_hashes)} missing transactions')
-        async with TaskGroup() as group:
-            tasks = {}
-            for tx_hash in missing_hashes:
-                tx_id = hash_to_hex_str(tx_hash)
-                tasks[await group.spawn(session.request_tx(tx_id))] = tx_hash
 
-            while tasks:
-                task = await group.next_done()
+        session = await self._main_session()
+
+        initial_batch_size = 20
+        max_concurrent_batches = 10
+
+        session.logger.debug(
+            "requesting %d missing transactions in JSON-RPC batches "
+            "of %d, with up to %d concurrent batches",
+            len(missing_hashes),
+            initial_batch_size,
+            max_concurrent_batches
+        )
+
+        minimum_batch_size = 5
+        max_small_batch_retries = 2
+        batch_number = 0
+
+        async def request_batch(batch, retry_count=0):
+            nonlocal had_timeout, batch_number
+
+            await self._wait_for_rate_limit()
+
+            batch_number += 1
+            rate_limited = 0
+
+            try:
+                async with session.send_batch() as rpc_batch:
+                    for tx_hash in batch:
+                        tx_id = hash_to_hex_str(tx_hash)
+                        rpc_batch.add_request(
+                            'blockchain.transaction.get',
+                            [tx_id]
+                        )
+
+                results = rpc_batch.results
+
+            except TaskTimeout:
+                had_timeout = True
+
+                session.logger.warning(
+                    "Transaction JSON-RPC batch timed out "
+                    "(%d transactions, retry %d)",
+                    len(batch),
+                    retry_count
+                )
+
+                # Split timed-out batches into smaller batches.
+                if len(batch) > minimum_batch_size:
+                    midpoint = len(batch) // 2
+                    smaller_batches = (
+                        batch[:midpoint],
+                        batch[midpoint:]
+                    )
+
+                    session.logger.warning(
+                        "Splitting timed-out transaction batch: "
+                        "%d -> %d + %d",
+                        len(batch),
+                        len(smaller_batches[0]),
+                        len(smaller_batches[1])
+                    )
+
+                    await asyncio.sleep(2)
+
+                    for smaller_batch in smaller_batches:
+                        await request_batch(smaller_batch)
+
+                else:
+                    # Retry small batches a limited number of times.
+                    if retry_count < max_small_batch_retries:
+                        delay = 5 * (retry_count + 1)
+
+                        session.logger.warning(
+                            "Retrying small transaction batch of %d "
+                            "after %d seconds (%d/%d)",
+                            len(batch),
+                            delay,
+                            retry_count + 1,
+                            max_small_batch_retries
+                        )
+
+                        await asyncio.sleep(delay)
+                        await request_batch(batch, retry_count + 1)
+
+                    else:
+                        session.logger.error(
+                            "Transaction batch remains unresolved after "
+                            "retries (%d transactions)",
+                            len(batch)
+                        )
+
+                return
+
+            except Exception as error:
+                had_timeout = True
+
+                if "Rate limit exceeded" in str(error):
+                    self._record_rate_limit(session)
+
+                session.logger.error(
+                    "Transaction JSON-RPC batch failed "
+                    "(%d transactions): %s",
+                    len(batch),
+                    error
+                )
+                return
+
+            if len(results) != len(batch):
+                had_timeout = True
+                session.logger.error(
+                    "Transaction batch returned %d results "
+                    "for %d requests",
+                    len(results),
+                    len(batch)
+                )
+                return
+
+            valid_transactions = []
+
+            for tx_hash, result in zip(batch, results):
                 wallet.response_count += 1
                 wallet.progress_event.set()
-                tx_hash = tasks.pop(task)
+
                 tx_id = hash_to_hex_str(tx_hash)
+
                 try:
-                    tx_hex = task.result()
+                    if isinstance(result, (Exception, CancelledError)):
+                        raise result
+
+                    tx_hex = result
                     tx = Transaction.from_hex(tx_hex)
-                    session.logger.debug(f'received tx {tx_id} bytes: {len(tx_hex)//2}')
+
+                    if tx.hash() != tx_hash:
+                        had_timeout = True
+
+                        logger.error(
+                            "Server returned transaction data that does "
+                            "not match requested txid %s",
+                            tx_id
+                        )
+                        continue
+
+                    session.logger.debug(
+                        f"received tx {tx_id} bytes: {len(tx_hex)//2}"
+                    )
+
                 except CancelledError:
                     had_timeout = True
+
+                except TaskTimeout:
+                    had_timeout = True
+
+                except RPCError as error:
+                    had_timeout = True
+
+                    if "Rate limit exceeded" in str(error):
+                        rate_limited += 1
+                    else:
+                        logger.exception(
+                            "fetching transaction %s",
+                            tx_id,
+                            exc_info=error
+                        )
+
                 except Exception as default_error:
-                    logger.exception("fetching transaction %s", tx_id, exc_info=default_error)
+                    had_timeout = True
+
+                    logger.exception(
+                        "fetching transaction %s",
+                        tx_id,
+                        exc_info=default_error
+                    )
+
                 else:
-                    wallet.add_transaction(tx_hash, tx, TxFlags.StateCleared | TxFlags.HasByteData,
-                        True)
+                    valid_transactions.append((
+                        tx_hash,
+                        tx,
+                        TxFlags.StateCleared | TxFlags.HasByteData
+                    ))
+
+            if valid_transactions:
+                wallet.add_transactions(valid_transactions, external=True)
+
+            if rate_limited:
+                self._record_rate_limit(session)
+
+                session.logger.warning(
+                    "Server rate-limited %d of %d transaction requests",
+                    rate_limited,
+                    len(batch)
+                )
+
+        # Run up to five JSON-RPC batches concurrently.
+        batches_per_group = initial_batch_size * max_concurrent_batches
+
+        for group_start in range(
+            0,
+            len(missing_hashes),
+            batches_per_group
+        ):
+            group = missing_hashes[
+                group_start:group_start + batches_per_group
+            ]
+
+            async with TaskGroup() as batch_group:
+                for batch_start in range(0, len(group), initial_batch_size):
+                    batch = group[
+                        batch_start:batch_start + initial_batch_size
+                    ]
+
+                    await batch_group.spawn(request_batch(batch))
+
         return had_timeout
-
-    # Removing duplicate code
-    # async def get_unspent(self, scripthash: str):
-        # '''Fetch list of unspent outputs for the given scripthash.'''
-        # return await self.send_request('blockchain.scripthash.listunspent', [scripthash])
-
 
     def _available_servers(self, protocol):
         now = time.time()
@@ -1809,50 +2723,413 @@ class Network(TriggeredCallbacks):
                 return server
             await sleep(10)
 
-    async def _request_proofs(self, wallet: 'Wallet', wanted_map) -> bool:
-        had_timeout = False
-        session = await self._main_session()
-        session.logger.debug(f'requesting {len(wanted_map)} proofs')
-        async with TaskGroup() as group:
-            tasks = {}
-            for tx_hash, tx_height in wanted_map.items():
-                tx_id = hash_to_hex_str(tx_hash)
-                tasks[await group.spawn(session.request_proof(tx_id, tx_height))] = (tx_hash,
-                    tx_id)
-            headers = await session.headers_at_heights(wanted_map.values())
 
-            while tasks:
-                task = await group.next_done()
-                tx_hash, tx_id = tasks.pop(task)
-                tx_height = wanted_map[tx_hash]
+
+
+    async def _request_proofs(self, wallet: 'Wallet', wanted_map) -> bool:
+        '''Request and verify Merkle proofs using concurrent JSON-RPC batches.'''
+
+        INITIAL_BATCH_SIZE = 20
+        MAX_CONCURRENT_BATCHES = 10
+        MINIMUM_BATCH_SIZE = 5
+        MAX_PROOF_RETRIES = 3
+        RETRY_DELAY = 2
+
+        had_timeout = False
+        retry_counts = {}
+
+        session = await self._main_session()
+
+        session.logger.debug(
+            f'requesting {len(wanted_map)} proofs in batches of '
+            f'{INITIAL_BATCH_SIZE}, with up to '
+            f'{MAX_CONCURRENT_BATCHES} concurrent batches'
+        )
+
+        # Retrieve the headers needed to verify the proofs.
+        headers = await session.headers_at_heights(wanted_map.values())
+
+        async def retry_proofs(items, reason):
+            '''Retry failed proofs with a bounded retry count per pass.'''
+            retry_items = []
+
+            for tx_hash, tx_height in items:
+                key = (tx_hash, tx_height)
+                retries = retry_counts.get(key, 0)
+
+                if retries < MAX_PROOF_RETRIES:
+                    retry_counts[key] = retries + 1
+                    retry_items.append((tx_hash, tx_height))
+                else:
+                    session.logger.warning(
+                        f'deferring proof for '
+                        f'{hash_to_hex_str(tx_hash)} after '
+                        f'{MAX_PROOF_RETRIES} retries in this pass: '
+                        f'{reason}'
+                    )
+
+            if retry_items:
+                await asyncio.sleep(RETRY_DELAY)
+                await request_batch(retry_items)
+
+        async def request_batch(chunk):
+            nonlocal had_timeout
+
+            if not chunk:
+                return
+
+            await self._wait_for_rate_limit()
+
+            try:
+                async with session.send_batch() as batch:
+                    for tx_hash, tx_height in chunk:
+                        tx_id = hash_to_hex_str(tx_hash)
+                        batch.add_request(
+                            REQUEST_MERKLE_PROOF,
+                            [tx_id, tx_height]
+                        )
+
+                results = batch.results
+
+            except CancelledError:
+                raise
+
+            except Exception as e:
+                had_timeout = True
+                error_text = str(e).lower()
+
+                is_rate_limited = "rate limit exceeded" in error_text
+                is_timeout = (
+                    isinstance(e, TaskTimeout)
+                    or "timed out" in error_text
+                )
+
+                if is_rate_limited:
+                    self._record_rate_limit(session)
+
+                # Split large failed batches rather than permanently
+                # reducing the session's batch size.
+                if (
+                    (is_timeout or is_rate_limited)
+                    and len(chunk) > MINIMUM_BATCH_SIZE
+                ):
+                    midpoint = len(chunk) // 2
+                    first_half = chunk[:midpoint]
+                    second_half = chunk[midpoint:]
+
+                    session.logger.warning(
+                        'Splitting failed Merkle proof batch: '
+                        '%d -> %d + %d (%s)',
+                        len(chunk),
+                        len(first_half),
+                        len(second_half),
+                        'rate limit' if is_rate_limited else 'timeout'
+                    )
+
+                    if is_rate_limited:
+                        await self._wait_for_rate_limit()
+                    else:
+                        await asyncio.sleep(RETRY_DELAY)
+
+                    await request_batch(first_half)
+                    await request_batch(second_half)
+                    return
+
+                # Small batches and other failures receive bounded retries.
+                session.logger.warning(
+                    'Merkle proof batch failed (%d requests): %s',
+                    len(chunk),
+                    e
+                )
+
+                await retry_proofs(
+                    chunk,
+                    str(e)
+                )
+                return
+
+            if len(results) != len(chunk):
+                had_timeout = True
+
+                session.logger.error(
+                    f'Merkle proof batch returned {len(results)} results '
+                    f'for {len(chunk)} requests'
+                )
+
+                await retry_proofs(
+                    chunk,
+                    'mismatched batch result count'
+                )
+                return
+
+            rate_limited_items = []
+            failed_items = []
+            valid_proofs = []
+
+            for (tx_hash, tx_height), result in zip(chunk, results):
+                tx_id = hash_to_hex_str(tx_hash)
+
                 try:
-                    result = task.result()
-                    branch = [hex_str_to_hash(item) for item in result['merkle']]
+                    if isinstance(result, CancelledError):
+                        raise result
+
+                    if isinstance(result, Exception):
+                        raise result
+
+                    branch = [
+                        hex_str_to_hash(item)
+                        for item in result['merkle']
+                    ]
                     tx_pos = result['pos']
-                    proven_root = _root_from_proof(tx_hash, branch, tx_pos)
-                    header = headers[wanted_map[tx_hash]]
+                    proven_root = _root_from_proof(
+                        tx_hash, branch, tx_pos
+                    )
+                    header = headers[tx_height]
+
                 except CancelledError:
-                    had_timeout = True
+                    raise
+
                 except Exception as e:
-                    logger.error(f'getting proof for {tx_id}: {e}')
+                    had_timeout = True
+
+                    if "rate limit exceeded" in str(e).lower():
+                        rate_limited_items.append(
+                            (tx_hash, tx_height)
+                        )
+                    else:
+                        logger.error(
+                            f'getting proof for {tx_id}: {e}'
+                        )
+                        failed_items.append(
+                            (tx_hash, tx_height)
+                        )
+
                 else:
                     if header.merkle_root == proven_root:
-                        logger.debug(f'received valid proof for {tx_id}')
-                        wallet.add_transaction_proof(tx_hash, tx_height, header.timestamp, tx_pos,
-                            tx_pos, branch)
+                        # Make sure the proof's block is still on
+                        # the currently selected chain.
+                        try:
+                            current_chain = self.chain()
+                            current_header = (
+                                current_chain.header_at_height(tx_height)
+                                if current_chain else None
+                            )
+                        except MissingHeader:
+                            current_header = None
+
+                        if (
+                            current_header is None
+                            or current_header.hash != header.hash
+                        ):
+                            logger.debug(
+                                f'ignoring proof for {tx_id}: block at '
+                                f'height {tx_height} is no longer on '
+                                f'the selected chain'
+                            )
+                            continue
+
+                        logger.debug(
+                            f'received valid proof for {tx_id}'
+                        )
+
+                        valid_proofs.append((
+                            tx_hash,
+                            tx_height,
+                            header.timestamp,
+                            tx_pos,
+                            tx_pos,
+                            branch
+                        ))
+
                     else:
+                        had_timeout = True
                         hhts = hash_to_hex_str
-                        logger.error(f'invalid proof for tx {tx_id} in block '
-                                     f'{hhts(header.hash)}; got {hhts(proven_root)} expected '
-                                     f'{hhts(header.merkle_root)}')
+
+                        logger.error(
+                            f'invalid proof for tx {tx_id} in block '
+                            f'{hhts(header.hash)}; got '
+                            f'{hhts(proven_root)} expected '
+                            f'{hhts(header.merkle_root)}'
+                        )
+
+                        failed_items.append(
+                            (tx_hash, tx_height)
+                        )
+
+            if valid_proofs:
+                wallet.add_transaction_proofs(valid_proofs)
+
+            if rate_limited_items:
+                self._record_rate_limit(session)
+
+                session.logger.warning(
+                    'Server rate-limited %d Merkle proof requests',
+                    len(rate_limited_items)
+                )
+
+                await retry_proofs(
+                    rate_limited_items,
+                    'rate limit exceeded'
+                )
+
+            if failed_items:
+                await retry_proofs(
+                    failed_items,
+                    'individual proof request or verification failure'
+                )
+
+            if not rate_limited_items and not failed_items:
+                await asyncio.sleep(0.1)
+
+        # Process requests in groups of up to 25 concurrent batches.
+        pending = list(wanted_map.items())
+        group_size = INITIAL_BATCH_SIZE * MAX_CONCURRENT_BATCHES
+
+        for group_start in range(0, len(pending), group_size):
+            group = pending[group_start:group_start + group_size]
+
+            async with TaskGroup() as group_tasks:
+                for batch_start in range(0, len(group), INITIAL_BATCH_SIZE):
+                    chunk = group[
+                        batch_start:batch_start + INITIAL_BATCH_SIZE
+                    ]
+                    await group_tasks.spawn(request_batch(chunk))
+
         return had_timeout
 
+
+
+
+
+
     async def _monitor_on_status(self, group):
-        """worker task to process new aiorpcx 'Notifications' from queue"""
+        """Maintain the status queue processor on the current main session."""
         while True:
             session = await self._main_session()
-            script_hash, status = await self._on_status_queue.get()
-            await group.spawn(session._on_status_changed, script_hash, status)
+
+            if session._closed_event.is_set():
+                continue
+
+            try:
+                async with TaskGroup() as status_group:
+                    await status_group.spawn(
+                        self._process_status_queue, session
+                    )
+
+                    await session._closed_event.wait()
+                    await status_group.cancel_remaining()
+
+            except (RPCError, BatchError, DisconnectSessionError, TaskTimeout) \
+                    as error:
+                blacklist = (
+                    isinstance(error, DisconnectSessionError)
+                    and error.blacklist
+                )
+
+                self.logger.error(
+                    "Main-session status monitor disconnecting session: %s (%s)",
+                    error,
+                    type(error).__name__,
+                    exc_info=True,
+                )
+
+                if session in self.sessions:
+                    await session.disconnect(
+                        str(error), blacklist=blacklist
+                    )
+
+            while session in self.sessions:
+                await sleep(0.1)
+
+            self.logger.info(
+                "Main session closed; status processing will resume "
+                "on the next connection"
+            )
+
+
+    async def _process_status_queue(self, session):
+        """Coalesce pending status notifications and process them in batches."""
+        max_timeout_retries = 2
+        retry_delay = 2
+        consecutive_timeouts = 0
+
+        while True:
+            notifications = []
+            start = 0
+
+            try:
+                notifications.append(
+                    await self._on_status_queue.get()
+                )
+                await sleep(0.02)
+
+                # Drain all notifications currently waiting in the queue.
+                while not self._on_status_queue.empty():
+                    notifications.append(
+                        self._on_status_queue.get_nowait()
+                    )
+
+                # Keep only the latest status for each script hash.
+                latest_notifications = {}
+                for script_hash, status in notifications:
+                    latest_notifications[script_hash] = status
+
+                notifications = list(latest_notifications.items())
+
+                # Process unique notifications in manageable RPC batches.
+                for start in range(0, len(notifications), 400):
+                    batch = notifications[start:start + 400]
+                    await session._process_status_batch(batch)
+
+                # A complete successful cycle resets the timeout counter.
+                consecutive_timeouts = 0
+
+            except (CancelledError, RPCError, BatchError,
+                    DisconnectSessionError, TaskTimeout) as error:
+
+                # Restore notifications not yet successfully processed,
+                # including those removed during the coalescing phase.
+                pending = notifications[start:]
+
+                while not self._on_status_queue.empty():
+                    pending.append(
+                        self._on_status_queue.get_nowait()
+                    )
+
+                # Coalesce again, preserving the newest status.
+                latest_pending = {}
+                for script_hash, status in pending:
+                    latest_pending[script_hash] = status
+
+                for notification in latest_pending.items():
+                    self._on_status_queue.put_nowait(notification)
+
+                # Retry transient timeouts only while the session is usable.
+                if isinstance(error, TaskTimeout):
+                    if session.is_closing() or session._closed_event.is_set():
+                        raise
+
+                    consecutive_timeouts += 1
+
+                    if consecutive_timeouts > max_timeout_retries:
+                        self.logger.warning(
+                            "Status processing timed out repeatedly; "
+                            "allowing the existing reconnect mechanism to run"
+                        )
+                        raise
+
+                    self.logger.warning(
+                        f"Status processing timed out; retrying in "
+                        f"{retry_delay} seconds "
+                        f"({consecutive_timeouts}/{max_timeout_retries})"
+                    )
+
+                    await sleep(retry_delay)
+                    continue
+
+                raise
+
+
 
     async def _monitor_txs(self, wallet: 'Wallet') -> None:
         '''Raises: RPCError, BatchError, TaskTimeout, DisconnectSessionError'''
@@ -1862,7 +3139,11 @@ class Network(TriggeredCallbacks):
         # first having it's data. So after fetching transactions, it becomes necessary to fetch
         # proofs again, and loop at least twice. So this loop only blocks if it knows for sure
         # there are no outstanding needs for either transaction data or proof.
+        retry_delay = 2
+
         while True:
+            await self._wait_for_rate_limit()
+
             # The set of transactions we know about, but lack the actual transaction data for.
             wanted_tx_map = wallet.missing_transactions()
             # The set of transactions we have data for, but not proof for.
@@ -1880,9 +3161,23 @@ class Network(TriggeredCallbacks):
                 await wallet.txs_changed_event.wait()
                 wallet.txs_changed_event.clear()
 
-            async with TaskGroup() as group:
-                for coro in coros:
-                    await group.spawn(coro)
+            if coros:
+                async with TaskGroup() as group:
+                    tasks = [
+                        await group.spawn(coro)
+                        for coro in coros
+                    ]
+
+                failed = any(
+                    task.result()
+                    for task in tasks
+                )
+
+                if failed:
+                    await sleep(retry_delay)
+                    retry_delay = min(retry_delay * 2, 30)
+                else:
+                    retry_delay = 2
 
     async def _monitor_active_keys(self, account) -> None:
         '''Raises: RPCError, TaskTimeout'''
@@ -1909,21 +3204,253 @@ class Network(TriggeredCallbacks):
                 for script_type, script in account.get_possible_scripts_for_id(k) ]
             await session.unsubscribe_from_pairs(account, pairs)
 
-    async def _maintain_wallet(self, wallet: 'Wallet') -> None:
-        '''Put all tasks for a single wallet in a group so they can be cancelled together.'''
+    async def _maintain_wallet(self, wallet):
         logger.info('maintaining wallet %s', wallet)
         try:
             while True:
+                session = await self._main_session()
+
                 try:
                     async with TaskGroup() as group:
                         await group.spawn(self._monitor_txs, wallet)
+
+                        # Stop wallet monitoring when its main session closes.
+                        await session._closed_event.wait()
+                        await group.cancel_remaining()
+
                 except (RPCError, BatchError, DisconnectSessionError, TaskTimeout) as error:
                     blacklist = isinstance(error, DisconnectSessionError) and error.blacklist
-                    session = self.main_session()
-                    if session:
-                        await session.disconnect(str(error), blacklist=blacklist)
+
+                    # Never disconnect a replacement session because of an
+                    # error originating from an older session.
+                    if session is self.main_session():
+                        logger.error(
+                            "Wallet monitor disconnecting main session for %s: %s (%s)",
+                            wallet,
+                            error,
+                            type(error).__name__,
+                            exc_info=True,
+                        )
+                        await session.disconnect(
+                            str(error),
+                            blacklist=blacklist
+                        )
+
+                # Wait for the old session to be fully removed before
+                # restarting wallet monitoring.
+                while session in self.sessions:
+                    await sleep(0.1)
+
         finally:
             logger.info('stopped maintaining %s', wallet)
+
+
+
+    async def _monitor_electrumr_sync(self, account):
+        """Detect used future keys and recover incomplete ElectrumR syncs."""
+        if account.type() in (
+            AccountType.IMPORTED_ADDRESS,
+            AccountType.IMPORTED_PRIVATE_KEY,
+        ):
+            return
+
+        lookahead_count = 20
+        request_delay = 0.25
+        initial_delay = 45
+        check_interval = 120
+        recovery_cooldown = 300
+
+        derive_script_template = getattr(
+            account, "derive_script_template", None
+        )
+        get_next_derivation_index = getattr(
+            account, "get_next_derivation_index", None
+        )
+
+        if not callable(derive_script_template) or not callable(
+            get_next_derivation_index
+        ):
+            return
+
+        while True:
+            session = await self._main_session()
+
+            # This is the existing ElectrumR capability gate.
+            # ElectrumX accounts do not receive any watchdog requests.
+            if not session.history_pages_supported:
+                return
+
+            await account._synchronized_event.wait()
+            await sleep(initial_delay)
+
+            if session is not self.main_session():
+                continue
+
+            if not account._synchronized_event.is_set():
+                continue
+
+            used_keys = []
+            probe_failed = False
+
+            probe_start_indexes = None
+            try:
+                probe_start_indexes = (
+                    get_next_derivation_index(RECEIVING_SUBPATH),
+                    get_next_derivation_index(CHANGE_SUBPATH),
+                )
+                for derivation_parent in (
+                    RECEIVING_SUBPATH,
+                    CHANGE_SUBPATH,
+                ):
+                    next_index = (
+                        probe_start_indexes[0]
+                        if derivation_parent == RECEIVING_SUBPATH
+                        else probe_start_indexes[1]
+                    )
+                    for offset in range(lookahead_count):
+                        index = next_index + offset
+                        derivation_path = (
+                            tuple(derivation_parent) + (index,)
+                        )
+
+                        script_template = derive_script_template(
+                            derivation_path
+                        )
+                        script_hash = scripthash_hex(
+                            script_template.to_script()
+                        )
+
+                        response = await session.send_request(
+                            "blockchain.scripthash.get_history_count",
+                            [script_hash],
+                        )
+
+                        if type(response) in (int, float):
+                            count = response
+                        elif isinstance(response, dict):
+                            if response.get("exact") is not True:
+                                raise ValueError(
+                                    "ElectrumR returned an inexact "
+                                    "history count"
+                                )
+                            count = response.get("total")
+                        else:
+                            raise ValueError(
+                                "Unexpected history count response"
+                            )
+
+                        if (
+                            type(count) not in (int, float)
+                            or count < 0
+                            or (
+                                type(count) is float
+                                and not count.is_integer()
+                            )
+                        ):
+                            raise ValueError(
+                                "Invalid ElectrumR history count"
+                            )
+
+                        count = int(count)
+
+                        if count > 0:
+                            used_keys.append(
+                                (derivation_parent, index, count)
+                            )
+
+                        await sleep(request_delay)
+
+            except (RPCError, TaskTimeout) as error:
+                self.logger.warning(
+                    "ElectrumR watchdog probe failed for %s: %s",
+                    account,
+                    error,
+                )
+                probe_failed = True
+
+            except Exception:
+                self.logger.exception(
+                    "ElectrumR watchdog encountered an error for %s",
+                    account,
+                )
+                probe_failed = True
+
+            if probe_failed:
+                await sleep(check_interval)
+                continue
+
+            current_indexes = (
+                get_next_derivation_index(RECEIVING_SUBPATH),
+                get_next_derivation_index(CHANGE_SUBPATH),
+            )
+
+            if (
+                not account._synchronized_event.is_set()
+                or current_indexes != probe_start_indexes
+            ):
+                self.logger.debug(
+                    "ElectrumR watchdog discarded probe for %s: "
+                    "account synchronization changed during probing",
+                    account,
+                )
+                await sleep(check_interval)
+                continue
+
+            if used_keys:
+                self.logger.warning(
+                    "ElectrumR watchdog found %d used future keys "
+                    "for %s",
+                    len(used_keys),
+                    account,
+                )
+
+                for derivation_parent, index, count in used_keys:
+                    self.logger.warning(
+                        "Future used key: chain=%s index=%d "
+                        "history_count=%d",
+                        derivation_parent,
+                        index,
+                        count,
+                    )
+
+                async with self._electrumr_recovery_lock:
+                    current_session = self.main_session()
+
+                    if current_session is not session:
+                        continue
+
+                    now = time.monotonic()
+
+                    if (
+                        self._electrumr_last_recovery is not None
+                        and now - self._electrumr_last_recovery
+                        < recovery_cooldown
+                    ):
+                        self.logger.info(
+                            "ElectrumR recovery cooldown active; "
+                            "skipping disconnect"
+                        )
+                    else:
+                        self._electrumr_last_recovery = now
+
+                        self.logger.warning(
+                            "Disconnecting ElectrumR session to "
+                            "recover incomplete wallet synchronization"
+                        )
+
+                        await session.disconnect(
+                            "automatic ElectrumR synchronization recovery"
+                        )
+
+            else:
+                self.logger.info(
+                    "ElectrumR watchdog found no used future keys "
+                    "for %s",
+                    account,
+                )
+
+            await sleep(check_interval)
+
 
     async def _maintain_account(self, account):
         '''Put all tasks for a single account in a group so they can be cancelled together.'''
@@ -1936,7 +3463,9 @@ class Network(TriggeredCallbacks):
                         await group.spawn(self._monitor_active_keys, account)
                         await group.spawn(self._monitor_inactive_keys, account)
                         await group.spawn(account.synchronize_loop)
-                        await group.spawn(self._monitor_on_status, group)
+                        await group.spawn(
+                            self._monitor_electrumr_sync, account
+                        )
 
                         # None of the above bvlock on things that necessarily are network events.
                         # So we explicitly detect that and handle it.
@@ -1947,17 +3476,135 @@ class Network(TriggeredCallbacks):
                     blacklist = isinstance(error, DisconnectSessionError) and error.blacklist
                     session = self.main_session()
                     if session:
+                        logger.error(
+                            "Account monitor disconnecting main session for %s: %s (%s)",
+                             account,
+                             error,
+                            type(error).__name__,
+                            exc_info=True,
+                        )
                         await session.disconnect(str(error), blacklist=blacklist)
-                if account in SVSession._subs_by_account:
-                    del SVSession._subs_by_account[account]
-                    account.request_count = 0
-                    account.response_count = 0
-                    wallet = account.get_wallet()
-                    wallet.request_count = 0
-                    wallet.response_count = 0
+                subs = SVSession._subs_by_account.pop(account, None)
+                if subs is not None:
+                    for script_hash in subs:
+                        SVSession._keyinstance_map.pop(script_hash, None)
+
+                account.request_count = 0
+                account.response_count = 0
+                wallet = account.get_wallet()
+                wallet.request_count = 0
+                wallet.response_count = 0
         finally:
             await SVSession.unsubscribe_account(account, self.main_session())
             logger.info(f'stopped maintaining account {account}')
+
+
+    async def _collect_historical_decoys(self):
+        """Run one bounded historical decoy collection pass."""
+        try:
+            local_height = self.get_local_height()
+
+            if local_height <= 0:
+                self.logger.warning(
+                    "Skipping historical decoy collection: "
+                    "local chain height unavailable"
+                )
+                return
+
+            self.logger.info(
+                "Starting historical decoy collection at local height %d",
+                local_height,
+            )
+
+            requests_made = await self.decoy_collector.collect_historical(
+                local_height
+            )
+
+            self.logger.info(
+                "Historical decoy collection finished; "
+                "%d metadata requests completed",
+                requests_made,
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception:
+            self.logger.exception(
+                "Historical decoy collection failed"
+            )
+
+
+
+    async def _collect_decoys(self):
+        """Load and top up the local decoy pool before subscribing."""
+        try:
+            # Collect historical candidates before preparing subscriptions.
+            await self._collect_historical_decoys()
+
+            self.decoy_hashes = self.decoy_manager.select_hashes(
+                DECOY_SUBSCRIPTION_COUNT
+            )
+
+            needed = max(
+                0, DECOY_SUBSCRIPTION_COUNT - len(self.decoy_hashes)
+            )
+
+            if needed:
+                added = self.decoy_collector.collect_blank(needed)
+                self.logger.info(
+                    "Added %d local blank decoys to the pool", added
+                )
+
+                self.decoy_hashes = self.decoy_manager.select_hashes(
+                    DECOY_SUBSCRIPTION_COUNT
+                )
+
+            self.logger.info(
+                "Prepared %d decoy hashes for subscription",
+                len(self.decoy_hashes),
+            )
+        except Exception:
+            self.logger.exception("Failed to prepare decoy subscriptions")
+        finally:
+            self.decoy_hashes_ready_event.set()
+
+
+    async def _monitor_decoy_subscriptions(self):
+        """Maintain decoy subscriptions on each main server session."""
+        await self.decoy_hashes_ready_event.wait()
+
+        if not self.decoy_hashes:
+            self.logger.warning(
+                "No decoy hashes available; skipping decoy subscriptions"
+            )
+            return
+
+        while True:
+            session = await self._main_session()
+
+            self.logger.info(
+                "Subscribing %d decoy scripts on main server session",
+                len(self.decoy_hashes),
+            )
+
+            try:
+                await session.subscribe_to_decoys(self.decoy_hashes)
+            except (TaskTimeout, RPCError) as e:
+                self.logger.warning(
+                    "Decoy subscription setup failed: %s", e
+                )
+
+            await session._closed_event.wait()
+
+            while session in self.sessions:
+                await sleep(0.1)
+
+            self.logger.info(
+                "Main session closed; decoy subscriptions will be restored "
+                "on the next connection"
+            )
+
 
     async def _main_session(self):
         while True:

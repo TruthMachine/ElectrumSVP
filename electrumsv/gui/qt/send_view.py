@@ -733,8 +733,17 @@ class SendView(QWidget):
 
     def _get_coins(self) -> List[UTXO]:
         if self.pay_from:
-            return self.pay_from
-        return self._account.get_spendable_coins(None, self._main_window.config)
+            spendable_coins = self._account.get_spendable_coins(
+                None,
+                self._main_window.config
+            )
+            spendable_set = set(spendable_coins)
+            return [coin for coin in self.pay_from if coin in spendable_set]
+
+        return self._account.get_spendable_coins(
+            None,
+            self._main_window.config
+        )
 
     def _sign_tx_and_broadcast_if_complete(self, amount: int, tx: Transaction) -> None:
         # confirmation dialog
