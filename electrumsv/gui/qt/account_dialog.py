@@ -118,7 +118,7 @@ class AccountDialog(QDialog):
                 mpk_text.addCopyButton(self._main_window.app)
                 mpk_text.setText(mpk_list[0])
                 mpk_text.repaint()  # macOS hack for Electrum #4777
-                form.add_row(QLabel(_("Master public key")), mpk_text, True)
+                form.add_row(QLabel(_("Account Extended Public Key")), mpk_text, True)
 
         if add_stretch:
             vbox.addStretch(1)

@@ -23,6 +23,8 @@
 @property (nonatomic, strong) AVCaptureSession *captureSession;
 @property (nonatomic, strong) AVCaptureVideoPreviewLayer *videoPreviewLayer;
 @property (nonatomic, strong) CIDetector *detector;
+@property (nonatomic, copy) NSString *lastMessage;
+@property (nonatomic, assign) NSTimeInterval lastMessageTime;
 
 -(BOOL)startReading;
 -(void)stopReading;
@@ -90,6 +92,8 @@
     }
 
     self.label.stringValue = @"";
+    self.lastMessage = nil;
+    self.lastMessageTime = 0;
 
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:captureDevice error:&error];
 
@@ -144,26 +148,39 @@
 }
 // This callback processes each video frame, sending it to CoreImage APIs for detecting QR Codes.
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
-    //NSLog(@"sample buffer did output");
     CIImage *img = [CIImage imageWithCVImageBuffer:CMSampleBufferGetImageBuffer(sampleBuffer)];
-    NSArray <CIFeature *> *features = [self.detector featuresInImage:img];
+    NSArray<CIFeature *> *features = [self.detector featuresInImage:img];
+
     for (CIFeature *f in features) {
         if ([f.type isEqualToString:CIFeatureTypeQRCode]) {
-            //NSLog(@"Feature %@ at %f,%f,%f,%f",f.type, f.bounds.origin.x, f.bounds.origin.y, f.bounds.size.width, f.bounds.size.height);
             CIQRCodeFeature *qr = (CIQRCodeFeature *)f;
-            //NSLog(@"Message: %@", qr.messageString);
             NSString *msg = qr.messageString;
-            // the below must be done on the main thread because it touches the GUI!
+
+            if (!msg) {
+                continue;
+            }
+
             dispatch_sync(dispatch_get_main_queue(), ^{
-                printf("%s\n",[msg UTF8String]); // tell calling process what the QR code is.
-                self.label.stringValue = msg;
-                [self stopReading];
-                [self.window close]; // this will trigger an app exit in windowWillClose: above. Comment this out if you want this app to be a standalone app.
+                NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+
+                if (![msg isEqualToString:self.lastMessage] ||
+                    now - self.lastMessageTime >= 0.5) {
+
+                    self.lastMessage = msg;
+                    self.lastMessageTime = now;
+
+                    printf("%s\n", [msg UTF8String]);
+                    fflush(stdout);
+                }
+
+                self.label.stringValue = @"QR code detected...";
             });
+
             return;
         }
     }
 }
+
 
 - (IBAction) onButton:(id)sender {
     [self startReading];

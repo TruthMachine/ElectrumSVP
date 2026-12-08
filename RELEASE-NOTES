@@ -33,7 +33,62 @@ We STRONGLY recommend you get comfortable and only send a small amount of Bitcoi
 at first, to yourself, to confirm the network is processing your transactions as expected.
 
 
+ElectrumSVP
+-----------
 
+# Release 0.3.0
+
+* **History and synchronization:** Major improvements to transaction history retrieval and wallet synchronization. The History tab now supports paginated loading through a "Show more" interface, allowing users to navigate large transaction histories without loading everything at once.
+* **ElectrumR integration:** Added support for ElectrumR servers and paginated history retrieval. This substantially improves the handling of large wallets, including wallets containing tens of thousands of addresses and transactions.
+* **Large wallet restoration:** Improved synchronization and transaction retrieval for wallets with large numbers of addresses and historical transactions. Significant performance and reliability improvements have been made to the restoration process.
+* **Networking:** Improvements to server connection handling, TLS connections, request throttling and synchronization reliability. Better handling of server disconnections and resource limitations.
+* **SPV verification:** Extended BREAD proof support for transaction and UTXO verification, with additional functionality for working with proof data.
+* **Transaction handling:** Improvements to transaction loading, previous transaction retrieval and offline transaction workflows.
+* **Watch-only wallets:** Expanded support for imported-address watch-only accounts, allowing users to manage and monitor externally controlled addresses within ElectrumSVP.
+* **Privacy:** Introduced experimental dummy-scripthash functionality, providing an additional approach to address synchronization and privacy.
+* **QR codes:** Improved QR code functionality, including animated QR code support through the updated QR reader.
+* **User interface:** Improvements to the Destinations and History interfaces, including better handling of large datasets and wallet synchronization updates.
+* **Platform support:** Added native Apple Silicon support for macOS, alongside the existing Intel-compatible build.
+
+
+
+
+# Release 0.2.0
+  * Release guide: https://electrumsv.io/articles/2026/electrumsvp-0_2_0.html
+  * Security: Fixed an issue where BIP39 mnemonic seed words could be retained in wallet metadata in plaintext. Existing affected wallets are automatically migrated, removing the legacy plaintext data.
+  * Blockchain headers: Improved header integrity checking, including detection of orphan blocks, chain reorganizations and inconsistent local header data. Header synchronization and recovery have also been improved.
+  * Header management: Added a graphical interface option to refresh blockchain headers, making it easier to recover from inconsistent local header data.
+  * BREAD verification: Improved proof retrieval by using locally stored Merkle proof data from the wallet database, reducing unnecessary server requests. Extended verification to unconfirmed transactions by linking them to confirmed transactions with available proof data.
+  * BREAD export: Added the ability to export BREAD JSON proof data for independent inspection and use with other tools.
+  * Transaction fees: Substantially overhauled transaction fee handling, display and construction, providing greater transparency and control over fees.
+  * UTXO management: Improved coin splitting, UTXO selection and transaction construction. Fixed maximum-amount calculations when using selected UTXOs, preserving the user's coin selection.
+  * Account management: Improved multiple-account support, account importing and restoration. Added protection against duplicate private-key imports and fixed imported private-key account display issues.
+  * Derivation paths: Corrected derivation path display for wallets using custom derivation paths.
+  * Address freezing: Improved freeze/unfreeze functionality in the Destinations tab, with clearer visual feedback and theme-aware highlighting.
+  * Themes: Added Light, Dark, Pink and Orange interface themes, available through Preferences.
+  * Exchange rates: Improved USD conversion and added additional exchange-rate providers, including Banana Blocks and Whatsonchain.
+  * Signing security: Fixed a nonce handling issue affecting sweep transaction signing.
+  * QR codes: Fixed a Windows QR scanning issue that could leave the camera locked after a scan.
+  * Platform compatibility: Fixed compatibility issues affecting Python 3.10 environments, improved Linux build reliability on newer distributions, and corrected additional macOS wallet data-path issues.
+  * Servers and explorers: Updated default server selections and block explorer information.
+  * User interface: Various improvements to interface sizing, spacing, status indicators, transaction information and overall consistency.
+
+# Release 0.1.0
+  * Release guide: https://electrumsv.io/articles/2026/electrumsvp-0_1_0.html
+  * First official release: ElectrumSVP's first stable release, continuing development of the ElectrumSV project with an emphasis on security, transparency, privacy and user control.
+  * Linux AppImage: Introduced a self-contained AppImage build for Linux, bundling the required dependencies for compatibility across a wide range of distributions. Improved Tor detection and support, with no requirement for libfuse2, including compatibility with TAILS.
+  * macOS: Introduced a macOS DMG distribution. Apple Silicon systems require Rosetta for this release.
+  * Dependencies: Upgraded major dependencies, including BitcoinX from 0.2.4 to 0.9.0, introducing security improvements and expanded functionality.
+  * Blockchain headers: Introduced a new block header format incorporating additional metadata required by the updated BitcoinX library. Bundled preloaded headers synchronized to a recent blockchain height for faster startup. Existing ElectrumSV wallets remain supported.
+  * BREAD verification: Replaced the previous BEEF verification implementation with BREAD (Blockchain Referenced Evidence and Data), providing a simplified verification approach focused on establishing the validity of funds.
+  * Sweep private keys: Introduced an improved private-key sweep function, supporting compressed and uncompressed keys, BIP38 encrypted keys, and BREAD/BEEF JSON UTXO imports. Includes custom transaction fees and safeguards against excessive fees.
+  * Transaction fees: Overhauled fee handling and standardized fees in satoshis per kilobyte (sats/kB). Fixed fee calculation issues and introduced configurable fees, low-fee warnings and minimum fee safeguards.
+  * UTXO splitting: Introduced improved coin-splitting functionality using the pay-to-many workflow, including fixed-amount and randomized splitting, enhanced batching and support for multiple currency units.
+  * BIP39: Added BIP39 seed support as the default for new wallet creation while retaining support for legacy Electrum seeds. Derivation paths are displayed alongside destinations and available in secured wallet data views for recovery.
+  * Coin control: Expanded UTXO management with address and individual UTXO freeze/unfreeze controls, as well as Send From functionality for more precise coin selection.
+  * Hardware wallets: Removed hardware wallet support to reduce complexity and eliminate reliance on fragile external dependencies.
+  * User interface: Redesigned the Destinations tab to display addresses and derivation paths, improved multisignature script display and copying, added additional currency units, and introduced general interface refinements.
+  * Known issues: Windows QR scanning could leave the camera locked after a scan, requiring an application restart.
 
 
 

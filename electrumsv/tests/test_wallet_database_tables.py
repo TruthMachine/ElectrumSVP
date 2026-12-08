@@ -656,6 +656,9 @@ class TestTransactionTable:
         _tx_hash, flags, _metadata = self.store.read_metadata(tx_hashes=[tx_hash])[0]
         assert TxFlags.StateReceived == flags
 
+
+
+
     @pytest.mark.timeout(8)
     def test_delete(self) -> None:
         to_add = []
@@ -824,6 +827,70 @@ class TestTransactionTable:
         assert db_tx_hash == tx_hash
         assert position1 == tx_position2
         assert merkle_branch1 == merkle_branch2
+
+
+
+    @pytest.mark.timeout(8)
+    def test_proofs_with_metadata(self):
+        entries = []
+        expected_proofs = {}
+
+        for i in range(2):
+            bytedata = os.urandom(10)
+            tx_hash = bitcoinx.double_sha256(bytedata)
+            initial_metadata = TxData(
+                height=None, fee=None, position=None,
+                date_added=1, date_updated=1)
+            entries.append((tx_hash, initial_metadata, bytedata, 0, None))
+
+            proof_position = 10 + i
+            proof_branch = [os.urandom(32) for _ in range(5)]
+            expected_proofs[tx_hash] = (proof_position, proof_branch)
+
+        with SynchronousWriter() as writer:
+            self.store.create(entries, completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        updates = []
+        for i, (tx_hash, _, _, _, _) in enumerate(entries):
+            metadata = TxData(
+                height=100 + i,
+                fee=200 + i,
+                position=10 + i,
+                date_updated=2)
+            proof_position, proof_branch = expected_proofs[tx_hash]
+            proof = TxProof(proof_position, proof_branch)
+            updates.append((
+                tx_hash, metadata, TxFlags.StateSettled, proof))
+
+        with SynchronousWriter() as writer:
+            self.store.update_proofs_with_metadata(
+                updates, completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        metadata_rows = self.store.read_metadata(
+            tx_hashes=[entry[0] for entry in entries])
+        assert len(metadata_rows) == 2
+
+        for tx_hash, flags, metadata in metadata_rows:
+            assert metadata.height in (100, 101)
+            assert metadata.position in (10, 11)
+            assert metadata.fee in (200, 201)
+            assert flags & TxFlags.HasHeight
+            assert flags & TxFlags.HasPosition
+            assert flags & TxFlags.HasProofData
+            assert flags & TxFlags.StateSettled
+
+        proof_rows = self.store.read_proof(
+            [entry[0] for entry in entries])
+        assert len(proof_rows) == 2
+
+        for tx_hash, (position, branch) in proof_rows:
+            expected_position, expected_branch = expected_proofs[tx_hash]
+            assert position == expected_position
+            assert branch == expected_branch
+
+
 
     @pytest.mark.timeout(8)
     def test_labels(self):
