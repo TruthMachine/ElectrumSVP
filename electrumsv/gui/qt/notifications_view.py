@@ -372,7 +372,7 @@ class NotificationCard(Card):
 
     def add_actions(self, layout: QVBoxLayout) -> None:
         dismiss_label = ClickableLabel()
-        dismiss_label.setPixmap(QPixmap(icon_path("icons8-delete.svg"))
+        dismiss_label.setPixmap(QPixmap(icon_path("icons8-delete.png"))
             .scaledToWidth(15, Qt.SmoothTransformation))
         dismiss_label.setToolTip(_("Dismiss this notification"))
         dismiss_label.clicked.connect(self._on_dismiss_button_clicked)

@@ -212,26 +212,26 @@ class PersistentHeaders:
 
             logger.info("Headers file integrity check passed")
 
-            try:
-                if self.validate_network:
+            if self.validate_network:
+                try:
                     self._validate_tip_against_network()
 
-            except HeaderNetworkCheckFailed as e:
-                # A temporary network/DNS failure must NOT cause us
-                # to throw away an otherwise valid local headers file.
-                logger.warning(
-                    "Skipping network header validation: %s",
-                    e,
-                )
+                except HeaderNetworkCheckFailed as e:
+                    # A temporary network/DNS failure must NOT cause us
+                    # to throw away an otherwise valid local headers file.
+                    logger.warning(
+                        "Skipping network header validation: %s",
+                        e,
+                    )
 
-            except HeaderChainMismatch as e:
-                # ElectrumX successfully confirmed that our local tip
-                # does not belong to the canonical chain.
-                logger.error(
-                    "Header chain mismatch detected: %s",
-                    e,
-                )
-                raise
+                except HeaderChainMismatch as e:
+                    # ElectrumX successfully confirmed that our local tip
+                    # does not belong to the canonical chain.
+                    logger.error(
+                        "Header chain mismatch detected: %s",
+                        e,
+                    )
+                    raise
 
 
             with open(self.file_path, "rb") as f:

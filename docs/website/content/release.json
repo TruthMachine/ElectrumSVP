@@ -1,11 +1,12 @@
+
 {
     "version": "1.0.0",
     "date": "2019-01-11T06:41:45.720171+13:00",
     "stable": {
-        "version": "0.2.0",
-        "date": "2026-09-17T12:00:00.000000-04:00",
+        "version": "0.3.0",
+        "date": "2026-12-07T12:00:00.000000-05:00",
         "signatures": [
-            "H1bKWlGzCESdLdTqWDc4+Mu0tH3n3g8K+HBgzUvH++gJDidrVDwGJWm3A4AeSqM4SOrqWtVKFfw4050jyrn3/sU="
+            "H6ttYE9OnGHAwzfwwwMjY2Id2w7apq2LqepoTHdDl4NnOsSh85zrWishsfiSFeutDKkLGAVDQMz6PuFvriPUbJs="
         ]
     },
     "unstable": {

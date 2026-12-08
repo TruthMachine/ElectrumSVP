@@ -49,8 +49,6 @@ from electrumsv.storage import WalletStorage
 from electrumsv.util import json_encode, json_decode, setup_thread_excepthook
 from electrumsv.wallet import Wallet
 
-# AppStateProxy.read_headers initializes headers after the profile is selected.
-# Importing the entry point (including --help) must not write to the default profile.
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
