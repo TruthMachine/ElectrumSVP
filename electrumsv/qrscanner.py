@@ -1,7 +1,12 @@
+
 #!/usr/bin/env python
 
 import os
+import sys
 import subprocess
+import queue
+import threading
+import time
 
 from electrumsv.platform import platform
 from electrumsv.startup import base_dir
@@ -263,7 +268,6 @@ def _scan_barcode_qt(device='', max_duration=120):
                 if barcode.format != zxingcpp.BarcodeFormat.QRCode:
                     continue
 
-
                 if animated_mode:
                     if not is_animated_qr(barcode.text):
                         continue
@@ -380,7 +384,7 @@ def _scan_barcode_qt(device='', max_duration=120):
     return result['text']
 
 
-def scan_barcode_osx(*args_ignored, **kwargs_ignored):
+def scan_barcode_osx(max_duration=120):
     prog = os.path.join(
         base_dir,
         "CalinsQRReader.app",
@@ -394,25 +398,104 @@ def scan_barcode_osx(*args_ignored, **kwargs_ignored):
             "Cannot start QR scanner; helper app not found."
         )
 
+    p = None
+
     try:
-        with subprocess.Popen(
+        p = subprocess.Popen(
             [prog],
-            stdout=subprocess.PIPE
-        ) as p:
-            return (
-                p.stdout
-                .read()
-                .decode('utf-8')
-                .strip()
-            )
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=1,
+            universal_newlines=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+
+        received_lines = queue.Queue()
+
+        def read_output():
+            try:
+                for line in p.stdout:
+                    received_lines.put(line.rstrip('\r\n'))
+            finally:
+                received_lines.put(None)
+
+        reader = threading.Thread(
+            target=read_output,
+            daemon=True
+        )
+        reader.start()
+
+        animated_receiver = QRReassembler()
+        animated_mode = False
+
+        deadline = time.monotonic() + max_duration
+
+        while True:
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                return ''
+
+            try:
+                msg = received_lines.get(timeout=remaining)
+            except queue.Empty:
+                return ''
+
+            if msg is None:
+                return ''
+
+            if not msg:
+                continue
+
+            if animated_mode:
+                if not is_animated_qr(msg):
+                    continue
+            else:
+                if not is_animated_qr(msg):
+                    return msg
+
+            try:
+                animated_receiver.add_frame(msg)
+                animated_mode = True
+            except ValueError:
+                continue
+
+            if animated_receiver.is_complete():
+                try:
+                    return animated_receiver.reassemble()
+                except ValueError:
+                    animated_receiver.reset()
+                    animated_mode = False
+                    continue
 
     except OSError as e:
         raise RuntimeError(
             "Cannot start camera helper app; {}".format(e.strerror)
         )
 
+    finally:
+        if p is not None:
+            if p.poll() is None:
+                p.terminate()
+
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+
+            if p.stdout:
+                p.stdout.close()
+
+
 
 def scan_barcode(device='', max_duration=120):
+    if sys.platform == 'darwin':
+        return scan_barcode_osx(
+            max_duration=max_duration
+        )
+
     return _scan_barcode_qt(
         device=device,
         max_duration=max_duration

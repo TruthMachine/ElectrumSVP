@@ -326,9 +326,21 @@ class XTxInput(TxInput):
     def estimated_size(self) -> int:
         '''Return an estimated of serialized input size in bytes.'''
         saved_script_sig = self.script_sig
-        x_pubkeys = [x_pubkey.to_public_key() for x_pubkey in self.x_pubkeys]
-        signatures = [dummy_signature] * self.threshold
-        self.script_sig = create_script_sig(self.script_type, self.threshold, x_pubkeys, signatures)
+
+        if self.script_type == ScriptType.P2PKH and not self.x_pubkeys:
+            # Imported-address inputs have no public key metadata.
+            # Estimate a standard P2PKH scriptSig using a compressed public key.
+            estimated_script_sig = Script(
+                push_item(dummy_signature) +
+                push_item(bytes(33))
+            )
+            self.script_sig = estimated_script_sig
+        else:
+            x_pubkeys = [x_pubkey.to_public_key() for x_pubkey in self.x_pubkeys]
+            signatures = [dummy_signature] * self.threshold
+            self.script_sig = create_script_sig(
+                self.script_type, self.threshold, x_pubkeys, signatures)
+
         size = self.size()
         self.script_sig = saved_script_sig
         return size

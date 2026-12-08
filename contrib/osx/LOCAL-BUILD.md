@@ -57,11 +57,11 @@ Build outside cloud-synchronized folders: macOS file-provider attributes can inv
 framework signatures when a bundle is built inside Documents. Archive the checked
 bundle for transport rather than changing Gatekeeper settings.
 
-`local.spec` explicitly requests `target_arch='universal2'`. Do not merge two
+`local.spec` selects the `universal2` PyInstaller target. Do not merge two
 finished PyInstaller executables with lipo: their embedded archives do not merge.
 Check **all** Mach-O files in the bundle, not only its launcher, for both slices.
-The app uses Qt's current QR scanner and includes zxing-cpp; the obsolete native
-CalinsQRReader helper is not needed by `scan_barcode()`.
+Version 0.3.0 uses the nested CalinsQRReader app for macOS camera scanning.
+The recipe bundles and signs the helper included in the source checkout.
 
 For startup checks, use the bundle executable with `--help`, then `-D` pointing
 to a fresh temporary profile and `gui --offline`. Repeat with `arch -arm64` and

@@ -5,6 +5,7 @@ import ctypes.util
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
@@ -12,6 +13,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 root = Path(SPECPATH).resolve().parents[1]
 version = runpy.run_path(str(root / 'electrumsv/version.py'))['PACKAGE_VERSION']
 commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+target_arch = 'universal2'
 ctypes.CDLL('/System/Library/Frameworks/AppKit.framework/AppKit', mode=ctypes.RTLD_GLOBAL)
 
 libusb = os.environ.get('ELECTRUMSV_LIBUSB') or ctypes.util.find_library('usb-1.0')
@@ -39,7 +41,7 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, exclude_binaries=True, name=version,
-    target_arch='universal2', console=False, strip=False, upx=False)
+    target_arch=target_arch, console=False, strip=False, upx=False)
 coll = COLLECT(exe, a.binaries, a.datas, name='ElectrumSV-local', strip=False, upx=False)
 app = BUNDLE(coll, name='ElectrumSV.app',
     icon=str(root / 'contrib/osx/ElectrumSV.icns'),
@@ -52,3 +54,18 @@ app = BUNDLE(coll, name='ElectrumSV.app',
         'NSSupportsAutomaticGraphicsSwitching': True,
         'NSCameraUsageDescription': 'Scan payment and transaction QR codes.',
     })
+
+# Keep the helper as a nested app so macOS can identify it for camera access.
+contents = Path(app.name) / 'Contents'
+helper_name = 'CalinsQRReader.app'
+helper = contents / 'Frameworks' / helper_name
+shutil.copytree(root / 'contrib/osx/CalinsQRReader' / helper_name, helper, dirs_exist_ok=True)
+scanner = helper / 'Contents/MacOS/CalinsQRReader'
+if target_arch != 'universal2':
+    subprocess.run(['lipo', str(scanner), '-thin', target_arch, '-output', str(scanner)],
+        check=True)
+resource_link = contents / 'Resources' / helper_name
+resource_link.unlink(missing_ok=True)
+resource_link.symlink_to(Path('../Frameworks') / helper_name)
+for bundle in (helper, Path(app.name)):
+    subprocess.run(['codesign', '--force', '--sign', '-', str(bundle)], check=True)

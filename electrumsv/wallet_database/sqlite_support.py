@@ -117,71 +117,135 @@ class SqliteWriteDispatcher:
 
         self._writer_thread.start()
 
+
+
     def _writer_thread_main(self) -> None:
         self._db: sqlite3.Connection = self._db_context.acquire_connection()
 
-        maximum_batch_size = 10
+        # Ordered from largest to smallest. The first value is the normal
+        # operating batch size; subsequent values are failure fallbacks.
+        batch_sizes = (100, 50, 20, 10, 5, 2, 1)
+        batch_size_index = 0
+        successful_batches_at_reduced_size = 0
+        recovery_probe_active = False
         write_entries: List[WriteEntryType] = []
         write_entry_backlog: List[WriteEntryType] = []
+
         while self._is_alive:
             self._writer_loop_event.set()
 
-            if len(write_entry_backlog):
-                assert maximum_batch_size == 1
-                write_entries = [ write_entry_backlog.pop(0) ]
+            maximum_batch_size = batch_sizes[batch_size_index]
+
+            if write_entry_backlog:
+                # Retry previously rolled-back entries before processing new writes.
+                # Preserve their original order while draining them in batches.
+                batch_size = min(maximum_batch_size, len(write_entry_backlog))
+                write_entries = write_entry_backlog[:batch_size]
+                del write_entry_backlog[:batch_size]
             else:
-                # Block until we have at least one write action. If we already have write
-                # actions at this point, it is because we need to retry after a transaction
-                # was rolled back.
+                # Block until we have at least one write action.
                 try:
                     write_entry: WriteEntryType = self._writer_queue.get(timeout=0.1)
                 except queue.Empty:
                     if self._exit_when_empty:
                         return
                     continue
-                write_entries = [ write_entry ]
 
-            # Gather the rest of the batch for this transaction.
-            while len(write_entries) < maximum_batch_size and not self._writer_queue.empty():
-                write_entries.append(self._writer_queue.get_nowait())
+                write_entries = [write_entry]
 
-            # Using the connection as a context manager, apply the batch as a transaction.
+                # Gather the rest of the batch for this transaction.
+                while (len(write_entries) < maximum_batch_size and
+                        not self._writer_queue.empty()):
+                    write_entries.append(self._writer_queue.get_nowait())
+
+            # Apply the batch as a single SQLite transaction.
             time_start = time.time()
             completion_callbacks: List[CompletionEntryType] = []
             total_size_hint = 0
+
             try:
                 with self._db:
-                    # We have to force a grouped statement transaction with the explicit 'begin'.
+                    # Force a grouped statement transaction with explicit begin.
                     self._db.execute('begin')
+
                     for write_callback, completion_callback, entry_size_hint in write_entries:
                         write_callback(self._db)
+
                         if completion_callback is not None:
                             completion_callbacks.append((completion_callback, None))
+
                         total_size_hint += entry_size_hint
-                # The transaction was successfully committed.
+
+
             except Exception as e:
-                # Exception: This is caught because we need to relay any exception to the
-                # calling context's completion notification callback.
+                # Relay database errors through the completion notification callback.
                 self._logger.exception("Database write failure", exc_info=e)
-                # The transaction was rolled back.
+
                 if len(write_entries) > 1:
-                    self._logger.debug("Retrying with batch size of 1")
-                    # We're going to try and reapply the write actions one by one.
-                    maximum_batch_size = 1
-                    write_entry_backlog = write_entries
+                    # Reduce the batch size and retry the rolled-back entries.
+                    previous_batch_size = maximum_batch_size
+                    if batch_size_index < len(batch_sizes) - 1:
+                        batch_size_index += 1
+
+                    maximum_batch_size = batch_sizes[batch_size_index]
+                    successful_batches_at_reduced_size = 0
+                    recovery_probe_active = False
+
+                    self._logger.info(
+                        "SQLite writer reducing batch size from %d to %d "
+                        "after failed batch of %d",
+                        previous_batch_size, maximum_batch_size, len(write_entries)
+                    )
+
+                    # Put failed entries back at the front of the retry backlog.
+                    write_entry_backlog = write_entries + write_entry_backlog
                     continue
-                # We applied the batch actions one by one. If there was an error with this action
-                # then we've logged it, so we can discard it for lack of any other option.
+
+                # A single write failed. Report its exception through its callback,
+                # then discard it as in the original implementation.
                 if write_entries[0][1] is not None:
                     completion_callbacks.append((write_entries[0][1], e))
-            else:
-                if len(write_entries):
-                    time_ms = int((time.time() - time_start) * 1000)
-                    self._logger.debug("Invoked %d write callbacks (hinted at %d bytes) in %d ms",
-                        len(write_entries), total_size_hint, time_ms)
 
+            else:
+                if write_entries:
+                    time_ms = int((time.time() - time_start) * 1000)
+                    self._logger.debug(
+                        "Invoked %d write callbacks (hinted at %d bytes) in %d ms",
+                        len(write_entries), total_size_hint, time_ms
+                    )
+
+                    if recovery_probe_active:
+                        # Only a full batch at the normal size completes the probe.
+                        if len(write_entries) == batch_sizes[0]:
+                            self._logger.info(
+                                "SQLite writer recovery probe succeeded at "
+                                "batch size %d",
+                                batch_sizes[0]
+                            )
+                            recovery_probe_active = False
+
+                    elif batch_size_index > 0:
+                        # Count only full batches at the current reduced size.
+                        if len(write_entries) == maximum_batch_size:
+                            successful_batches_at_reduced_size += 1
+
+                        if successful_batches_at_reduced_size >= 10:
+                            self._logger.info(
+                                "SQLite writer probing recovery to batch size %d "
+                                "after 10 successful full batches at size %d",
+                                batch_sizes[0], maximum_batch_size
+                            )
+                            batch_size_index = 0
+                            successful_batches_at_reduced_size = 0
+                            recovery_probe_active = True
+
+            # Dispatch completion callbacks only after a successful commit,
+            # or after an individual write has failed.
             for dispatchable_callback in completion_callbacks:
-                self._callback_thread_pool.submit(self._dispatch_callback, *dispatchable_callback)
+                self._callback_thread_pool.submit(
+                    self._dispatch_callback, *dispatchable_callback
+                )
+
 
     def _dispatch_callback(self, callback: CompletionCallbackType,
             exc_value: Optional[Exception]) -> None:
