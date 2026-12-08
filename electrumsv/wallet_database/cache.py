@@ -35,6 +35,8 @@ class TransactionCache:
 
         self._logger = logs.get_logger("cache-tx")
         self._cache: Dict[bytes, TransactionCacheEntry] = {}
+        self._unsynced_hashes: Set[bytes] = set()
+        self._unverified_cursor: Optional[bytes] = None
         self._txdata_cache = LRUCache(max_size=txdata_cache_size)
         self._store = store
 
@@ -63,6 +65,14 @@ class TransactionCache:
         if bytedata is None:
             return True
         return tx_hash == double_sha256(bytedata)
+
+    def _update_unsynced_hash(self, tx_hash: bytes, flags: TxFlags) -> None:
+        if flags & TxFlags.HasByteData:
+            self._unsynced_hashes.discard(tx_hash)
+        else:
+            self._unsynced_hashes.add(tx_hash)
+
+
 
     def _entry_visible(self, entry_flags: int, flags: Optional[TxFlags]=None,
             mask: Optional[TxFlags]=None) -> bool:
@@ -114,6 +124,78 @@ class TransactionCache:
                         tx, flags | TxFlags.HasByteData, None)],
                     completion_callback=completion_callback)
 
+
+
+    def add_transactions(self, transactions: List[Tuple[bytes, Transaction, TxFlags]],
+            completion_callback: Optional[CompletionCallbackType]=None) -> None:
+        """Add or update multiple transactions with batched database writes."""
+        if not transactions:
+            if completion_callback is not None:
+                completion_callback(None)
+            return
+
+        # Preserve input order while ignoring duplicate transaction hashes.
+        unique_transactions = []
+        seen_hashes = set()
+        for tx_hash, tx, flags in transactions:
+            if tx_hash in seen_hashes:
+                continue
+            seen_hashes.add(tx_hash)
+            assert isinstance(tx, Transaction)
+            unique_transactions.append((tx_hash, tx, flags | TxFlags.HasByteData))
+
+        with self._lock:
+            date_updated = self._store._get_current_timestamp()
+            inserts = []
+            updates = []
+
+            for tx_hash, tx, flags in unique_transactions:
+                metadata = TxData(date_added=date_updated, date_updated=date_updated)
+                if tx_hash in self._cache:
+                    updates.append((tx_hash, metadata, tx, flags))
+                else:
+                    inserts.append((tx_hash, metadata, tx, flags, None))
+
+            if not inserts and not updates:
+                if completion_callback is not None:
+                    completion_callback(None)
+                return
+
+            remaining = int(bool(inserts)) + int(bool(updates))
+            callback_lock = threading.Lock()
+            completed = False
+
+            def _finish(exc_value):
+                nonlocal remaining, completed
+
+                with callback_lock:
+                    if completed:
+                        return
+
+                    if exc_value is not None:
+                        completed = True
+                    else:
+                        remaining -= 1
+                        if remaining == 0:
+                            completed = True
+                        else:
+                            return
+
+                if completion_callback is not None:
+                    completion_callback(exc_value)
+
+            if inserts:
+                self._add(inserts, completion_callback=_finish)
+
+            if updates:
+                updated_count = self._update(updates, completion_callback=_finish)
+                # _update does not queue a database write or invoke its callback
+                # when no entries require updating.
+                if updated_count == 0:
+                    _finish(None)
+
+
+
     def add(self, inserts: List[Tuple[bytes, TxData, Transaction, TxFlags, Optional[str]]],
             completion_callback: Optional[CompletionCallbackType]=None) -> None:
         with self._lock:
@@ -140,6 +222,7 @@ class TransactionCache:
             metadata = TxData(metadata.height, metadata.position, metadata.fee, date_added,
                 date_added)
             self._cache[tx_hash] = TransactionCacheEntry(metadata, flags)
+            self._update_unsynced_hash(tx_hash, flags)
             bytedata = None
             if tx is not None:
                 self._txdata_cache.set(tx_hash, tx)
@@ -182,7 +265,8 @@ class TransactionCache:
                 else entry.metadata.height
             position = incoming_metadata.position if incoming_flags & TxFlags.HasPosition \
                 else entry.metadata.position
-            new_metadata = TxData(height, position, fee, entry.metadata.date_added, date_updated)
+            new_metadata = TxData(height, position, fee, entry.metadata.date_added,
+                entry.metadata.date_updated)
             flags = self._adjust_metadata_flags(new_metadata, entry.flags & ~TxFlags.STATE_MASK)
 
             # incoming_flags & STATE_MASK declares if the state flags are touched by the update.
@@ -198,14 +282,19 @@ class TransactionCache:
             else:
                 flags |= entry.flags & TxFlags.HasByteData
 
-            if entry.metadata == new_metadata and entry.flags == flags:
+            if entry.metadata == new_metadata and entry.flags == flags and not (
+                    incoming_flags & TxFlags.HasByteData):
                 continue
+
+            new_metadata = TxData(height, position, fee, entry.metadata.date_added,
+                date_updated)
 
             self._validate_new_flags(tx_hash, flags)
             new_entry = TransactionCacheEntry(new_metadata, flags, entry.time_loaded)
             self._logger.debug("_update: %s %r %s %r %r", hash_to_hex_str(tx_hash),
                 incoming_metadata, TxFlags.to_repr(incoming_flags), entry, new_entry)
             self._cache[tx_hash] = new_entry
+            self._update_unsynced_hash(tx_hash, flags)
             if incoming_tx:  # serialize txs -> binary before all db writes
                 incoming_bytedata: Optional[bytes] = incoming_tx.to_bytes()
             else:
@@ -240,6 +329,7 @@ class TransactionCache:
             entry = self._get_entry(tx_hash)
             assert entry is not None
             entry.flags = (entry.flags & mask) | (flags & ~TxFlags.METADATA_FIELD_MASK)
+            self._update_unsynced_hash(tx_hash, entry.flags)
             self._validate_new_flags(tx_hash, entry.flags)
             # Update the cached metadata for the new modification date.
             metadata = entry.metadata
@@ -261,11 +351,63 @@ class TransactionCache:
             self._store.update_proof([ (tx_hash, proof, date_updated) ],
                 completion_callback=completion_callback)
 
+
+    def update_proofs_with_metadata(self,
+            updates: List[Tuple[bytes, TxData, TxFlags, TxProof]],
+            completion_callback: Optional[CompletionCallbackType]=None) -> None:
+        with self._lock:
+            update_map = {tx_hash: (metadata, flags, proof)
+                for tx_hash, metadata, flags, proof in updates}
+            desired_update_hashes = set(update_map)
+
+            date_updated = self._store._get_current_timestamp()
+            updated_entries = []
+
+            for tx_hash, entry in self._get_entries(
+                    tx_hashes=desired_update_hashes, require_all=True):
+                incoming_metadata, incoming_flags, proof = update_map[tx_hash]
+
+                fee = incoming_metadata.fee if incoming_flags & TxFlags.HasFee \
+                    else entry.metadata.fee
+                height = incoming_metadata.height if incoming_flags & TxFlags.HasHeight \
+                    else entry.metadata.height
+                position = incoming_metadata.position if incoming_flags & TxFlags.HasPosition \
+                    else entry.metadata.position
+
+                new_metadata = TxData(height, position, fee, entry.metadata.date_added,
+                    date_updated)
+
+                flags = self._adjust_metadata_flags(new_metadata,
+                    entry.flags & ~TxFlags.STATE_MASK)
+
+                if incoming_flags & TxFlags.STATE_MASK:
+                    flags |= incoming_flags & TxFlags.STATE_MASK
+                else:
+                    flags |= entry.flags & TxFlags.STATE_MASK
+
+                flags |= entry.flags & TxFlags.HasByteData
+                flags |= TxFlags.HasProofData
+
+                self._validate_new_flags(tx_hash, flags)
+
+                new_entry = TransactionCacheEntry(new_metadata, flags, entry.time_loaded)
+                self._cache[tx_hash] = new_entry
+                self._update_unsynced_hash(tx_hash, flags)
+
+                updated_entries.append((tx_hash, new_metadata, flags, proof))
+
+            if updated_entries:
+                self._store.update_proofs_with_metadata(updated_entries,
+                    completion_callback=completion_callback)
+
+
+
     def delete(self, tx_hash: bytes,
             completion_callback: Optional[CompletionCallbackType]=None) -> None:
         with self._lock:
             self._logger.debug("cache_deletion: %s", hash_to_hex_str(tx_hash))
             del self._cache[tx_hash]
+            self._unsynced_hashes.discard(tx_hash)
             self._txdata_cache.set(tx_hash, None)
             self._store.delete([ tx_hash ], completion_callback=completion_callback)
 
@@ -324,6 +466,7 @@ class TransactionCache:
                 # flushing we can assume that we will not be clobbering any fresh changes.
                 entry = TransactionCacheEntry(metadata, flags_get)
                 self._cache.update({ tx_hash: entry })
+                self._update_unsynced_hash(tx_hash, flags_get)
                 if bytedata is not None:
                     self._txdata_cache.set(tx_hash, Transaction.from_bytes(bytedata))
                 self._logger.debug("get_entry/cache_change: %r", (hash_to_hex_str(tx_hash),
@@ -485,6 +628,8 @@ class TransactionCache:
                     len(cache_additions),
                     len(existing_matches), existing_matches[:5])
             self._cache.update(cache_additions)
+            for tx_hash, entry in cache_additions.items():
+                self._update_unsynced_hash(tx_hash, entry.flags)
 
         results = []
         if store_tx_hashes is not None and len(store_tx_hashes):
@@ -507,18 +652,56 @@ class TransactionCache:
         return None
 
     def get_unsynced_hashes(self) -> List[bytes]:
-        entries = self.get_metadatas(flags=TxFlags.Unset, mask=TxFlags.HasByteData)
-        return [ t[0] for t in entries ]
+        with self._lock:
+            return list(self._unsynced_hashes)
+
+    def has_unsynced_transactions(self) -> bool:
+        with self._lock:
+            return bool(self._unsynced_hashes)
+
 
     def get_unverified_entries(self, watermark_height: int) \
             -> List[Tuple[bytes, TransactionCacheEntry]]:
-        results = self.get_metadatas(
-            flags=TxFlags.HasByteData | TxFlags.HasHeight,
-            mask=TxFlags.HasByteData | TxFlags.HasPosition | TxFlags.HasHeight)
-        if len(results) > 200:
-            results = results[:200]
-        return [ (tx_hash, self._cache[tx_hash]) for (tx_hash, metadata) in results
-            if 0 < cast(int, metadata.height) <= watermark_height ]
+        flags = TxFlags.HasByteData | TxFlags.HasHeight
+        mask = TxFlags.HasByteData | TxFlags.HasPosition | TxFlags.HasHeight
+
+        # Retrieve entries through the same path as the legacy implementation.
+        metadata_results = self.get_metadatas(flags, mask)
+
+        with self._lock:
+            entries = [
+                (tx_hash, self._cache[tx_hash])
+                for tx_hash, metadata in metadata_results
+            ]
+
+            if not entries:
+                return []
+
+            # Resume after the last transaction selected in the previous pass.
+            start_index = 0
+            if self._unverified_cursor is not None:
+                for index, (tx_hash, entry) in enumerate(entries):
+                    if tx_hash == self._unverified_cursor:
+                        start_index = (index + 1) % len(entries)
+                        break
+
+            results = []
+            for offset in range(len(entries)):
+                index = (start_index + offset) % len(entries)
+                tx_hash, entry = entries[index]
+
+                height = entry.metadata.height
+                if height is None or not 0 < height <= watermark_height:
+                    continue
+
+                results.append((tx_hash, entry))
+                if len(results) >= 200:
+                    break
+
+            if results:
+                self._unverified_cursor = results[-1][0]
+
+            return results
 
     def apply_reorg(self, reorg_height: int,
             completion_callback: Optional[CompletionCallbackType]=None) \

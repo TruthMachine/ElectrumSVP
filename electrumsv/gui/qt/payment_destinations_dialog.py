@@ -548,12 +548,17 @@ class PaymentDestinationsDialog(QDialog):
 
         # Selection-specific actions.
         if coins:
-            # Only unfrozen UTXOs can be used for Spend From.
+            # Only currently spendable UTXOs can be used for Spend From.
+            eligible_coins = set(
+                self._account.get_spendable_coins(
+                    None,
+                    self._main_window.config
+                )
+            )
             spendable_coins = [
                 coin for coin in coins
-                if not self._account.is_frozen_utxo(coin)
+                if coin in eligible_coins
             ]
-
             if spendable_coins:
                 menu.addAction(
                     _("Spend From"),

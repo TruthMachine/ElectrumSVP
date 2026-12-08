@@ -152,7 +152,7 @@ class SeedLayout(QVBoxLayout):
             "</p>")
         seed_help_label = HelpLabel("label text", seed_text)
         seed_help_label.setPixmap(
-            QPixmap(icon_path("icons8-info.svg")).scaledToWidth(16, Qt.SmoothTransformation))
+            QPixmap(icon_path("icons8-info.png")).scaledToWidth(16, Qt.SmoothTransformation))
         hbox.addWidget(seed_help_label)
         seed_label = QLabel(_("About importing a seed"))
         hbox.addWidget(seed_label)
