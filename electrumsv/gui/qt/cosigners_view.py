@@ -86,8 +86,8 @@ class CosignerCard(FormSectionWidget):
         cosigner_name_edit.textEdited.connect(self._event_name_changed)
         self._cosigner_name_edit = cosigner_name_edit
 
-        self._key_icon = read_QIcon('icons8-key.svg')
-        self._delete_icon = read_QIcon('icons8-delete.svg')
+        self._key_icon = read_QIcon('icons8-key.png')
+        self._delete_icon = read_QIcon('icons8-delete.png')
 
         key_edit = ShowQRTextEdit(self)
         key_edit.setPlaceholderText(_("Paste any extended public key for this cosigner here, or "
@@ -98,7 +98,7 @@ class CosignerCard(FormSectionWidget):
         self._show_qr_button = key_edit.qr_button
         self._key_copy_button = key_edit.addCopyButton(self._main_window.app)
         self._cosigner_key_button = key_edit.addButton(
-            'icons8-key.svg',
+            'icons8-key.png',
             self._event_click_set_cosigner_key, _("Specify key data"))
         self._show_secured_data_button = key_edit.addButton(
             "icons8-grand-master-key-32-windows.png",
@@ -110,7 +110,7 @@ class CosignerCard(FormSectionWidget):
         signed_by_label.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.MinimumExpanding)
         self._signed_by_label = signed_by_label
 
-        self.add_row(_("Master public key"), key_edit, True)
+        self.add_row(_("Account Extended Public Key"), key_edit, True)
         self.add_row(_("Name"), cosigner_name_edit, True)
         self.add_row(_("Signed by"), signed_by_label)
 

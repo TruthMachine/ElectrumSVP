@@ -5,6 +5,7 @@ import ctypes.util
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
@@ -57,3 +58,18 @@ app = BUNDLE(coll, name='ElectrumSV.app',
         'NSSupportsAutomaticGraphicsSwitching': True,
         'NSCameraUsageDescription': 'Scan payment and transaction QR codes.',
     })
+
+# Keep the helper as a nested app so macOS can identify it for camera access.
+contents = Path(app.name) / 'Contents'
+helper_name = 'CalinsQRReader.app'
+helper = contents / 'Frameworks' / helper_name
+shutil.copytree(root / 'contrib/osx/CalinsQRReader' / helper_name, helper, dirs_exist_ok=True)
+scanner = helper / 'Contents/MacOS/CalinsQRReader'
+if target_arch != 'universal2':
+    subprocess.run(['lipo', str(scanner), '-thin', target_arch, '-output', str(scanner)],
+        check=True)
+resource_link = contents / 'Resources' / helper_name
+resource_link.unlink(missing_ok=True)
+resource_link.symlink_to(Path('../Frameworks') / helper_name)
+for bundle in (helper, Path(app.name)):
+    subprocess.run(['codesign', '--force', '--sign', '-', str(bundle)], check=True)

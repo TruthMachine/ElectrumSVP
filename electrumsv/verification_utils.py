@@ -6,6 +6,7 @@ import hashlib
 import sqlite3
 import random
 import platform
+import threading
 from bitcoinx import Address, Bitcoin
 from PyQt5.QtWidgets import (
     QWidget, QPushButton, QVBoxLayout, QTextEdit, QDialog, QLabel,
@@ -31,7 +32,7 @@ SERVERS = {
     "sv.electrumr.sv": {"s": 50002},
     "electrumx.gorillapool.io": {"s": 50002},
     "sv2.electrumr.sv": {"s": 50002},
-    "sv2.satoshi.io": {"s": 50002},
+    #"sv2.satoshi.io": {"s": 50002},
     "sv.satoshi.io": {"s": 50002},
     "sv3.satoshi.io": {"s": 50002},
     "esv.bitails.io": {"s": 50002},
@@ -43,6 +44,12 @@ SERVERS = {
 }
 
 TIMEOUT = 5  # seconds
+
+# Temporarily avoid servers that have recently failed.
+SERVER_FAILURE_COOLDOWN = 30  # seconds
+
+_server_failure_until = {}
+_server_failure_lock = threading.Lock()
 
 # --- Paths & platform user dir ---
 def user_data_dir() -> str:
@@ -318,19 +325,71 @@ def load_cache(path):
 
 def save_cache(cache, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(cache, f, indent=2)
+
+    with CACHE_LOCK:
+        snapshot = json.loads(json.dumps(cache))
+
+        with open(path, "w") as f:
+            json.dump(snapshot, f, indent=2)
+
+CACHE_LOCK = threading.RLock()
+
+def initialize_profile(config):
+    """Initialize verification paths and caches for the selected profile."""
+    global DATA_DIR
+    global CACHE_DIR
+    global POSSIBLE_HEADER_PATHS
+    global MERKLE_CACHE_PATH
+    global ADDRESS_BEEF_CACHE_PATH
+    global CACHE
+    global ADDRESS_CACHE
+
+    DATA_DIR = config.path
+    CACHE_DIR = os.path.join(DATA_DIR, "cache")
+    os.makedirs(CACHE_DIR, exist_ok=True)
+
+    # Use only this profile's headers file. Never fall back to another profile.
+    POSSIBLE_HEADER_PATHS = [config.file_path('headers')]
+
+    MERKLE_CACHE_PATH = os.path.join(CACHE_DIR, "merkle_cache.json")
+    ADDRESS_BEEF_CACHE_PATH = os.path.join(CACHE_DIR, "merkle_address_cache.json")
+
+    CACHE = load_cache(MERKLE_CACHE_PATH)
+    ADDRESS_CACHE = load_cache(ADDRESS_BEEF_CACHE_PATH)
 
 
 CACHE = load_cache(MERKLE_CACHE_PATH)
 ADDRESS_CACHE = load_cache(ADDRESS_BEEF_CACHE_PATH)
-
 
 # Requests are sent to all ElectrumX servers in parallel.
 # Return immediately when the first valid response arrives.
 # Do not use ThreadPoolExecutor as a context manager here,
 # because exiting the context would wait for all running
 # requests to finish and defeat the purpose of the timeout/failover design.
+
+
+
+def get_configured_proxy():
+    """Return the configured SOCKS proxy settings for PySocks."""
+    proxy = app_state.config.get("proxy", None)
+
+    if proxy is None:
+        return None
+
+    if isinstance(proxy, str):
+        from electrumsv.network import SVProxy
+        proxy = SVProxy.from_string(proxy)
+
+        if proxy is None:
+            raise ValueError("Configured proxy could not be parsed")
+
+    return {
+        "kind": proxy.kind(),
+        "host": str(proxy.host()),
+        "port": int(proxy.port()),
+        "username": proxy.username() or None,
+        "password": proxy.password() or None,
+    }
 
 
 def electrum_request(method, params, servers=None):
@@ -348,19 +407,33 @@ def electrum_request(method, params, servers=None):
     server_items = list(servers.items())
     random.shuffle(server_items)
 
-    use_tor = (
+    now = time.monotonic()
+
+    with _server_failure_lock:
+        available_servers = [
+            item for item in server_items
+            if _server_failure_until.get(item[0], 0) <= now
+        ]
+
+        if available_servers:
+            server_items = available_servers
+        elif server_items:
+            # All servers are cooling down. Probe only one server
+            # instead of launching requests to every server again.
+            server_items = sorted(
+                server_items,
+                key=lambda item: _server_failure_until.get(item[0], 0),
+            )[:1]
+
+
+    is_tails = (
         os.path.exists("/etc/os-release")
         and "TAILS" in open("/etc/os-release").read().upper()
     )
 
+    configured_proxy = None if is_tails else get_configured_proxy()
+    use_tor = is_tails
     tor_proxy = ("127.0.0.1", 9050)
-
-    if not use_tor:
-        try:
-            with socket.create_connection(tor_proxy, timeout=1):
-                use_tor = True
-        except Exception:
-            pass
 
     def try_server(item):
         host, info = item
@@ -388,9 +461,30 @@ def electrum_request(method, params, servers=None):
                     socks.SOCKS5,
                     tor_proxy[0],
                     tor_proxy[1],
+                    rdns=True,
                 )
                 sock.settimeout(TIMEOUT)
                 sock.connect((host, port))
+
+            elif configured_proxy is not None:
+                proxy_type = (
+                    socks.SOCKS4
+                    if configured_proxy["kind"].upper() == "SOCKS4"
+                    else socks.SOCKS5
+                )
+
+                sock = socks.socksocket()
+                sock.set_proxy(
+                    proxy_type,
+                    configured_proxy["host"],
+                    configured_proxy["port"],
+                    rdns=True,
+                    username=configured_proxy["username"],
+                    password=configured_proxy["password"],
+                )
+                sock.settimeout(TIMEOUT)
+                sock.connect((host, port))
+
             else:
                 sock = socket.create_connection(
                     (host, port),
@@ -431,19 +525,33 @@ def electrum_request(method, params, servers=None):
 
             elapsed = time.perf_counter() - attempt_start
 
+            with _server_failure_lock:
+                _server_failure_until.pop(host, None)
+
 
             return response
 
         except Exception as e:
             elapsed = time.perf_counter() - attempt_start
+            now = time.monotonic()
 
-            print(
-                f"[ELECTRUMX] FAIL {method} -> "
-                f"{host}:{port} (S) "
-                f"after {elapsed:.3f}s: {repr(e)}"
-            )
+            with _server_failure_lock:
+                previous_until = _server_failure_until.get(host, 0)
+                should_log = previous_until <= now
+
+                _server_failure_until[host] = (
+                    now + SERVER_FAILURE_COOLDOWN
+                )
+
+            if should_log:
+                print(
+                    f"[ELECTRUMX] FAIL {method} -> "
+                    f"{host}:{port} (S) "
+                    f"after {elapsed:.3f}s: {repr(e)}"
+                )
 
             return None
+
 
         finally:
             try:

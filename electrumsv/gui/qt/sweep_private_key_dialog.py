@@ -242,12 +242,7 @@ class SweepPrivateKeyDialog(QDialog):
             return
 
         try:
-            result = self.main_window.broadcast_transaction(self.wallet, tx)
-            if isinstance(result, tuple) and result[0] != 1:
-                show_msg("Broadcast Failed", result[1], QMessageBox.Warning)
-                return
-
-            show_msg("Success", "Transaction broadcasted.")
+            self.main_window.broadcast_transaction(self.wallet, tx)
 
         except Exception as e:
             show_msg("Broadcast Failed", str(e), QMessageBox.Critical)

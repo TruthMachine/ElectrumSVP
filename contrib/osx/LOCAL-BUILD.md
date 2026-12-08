@@ -99,9 +99,9 @@ bundle for transport rather than changing Gatekeeper settings.
 
 `local.spec` passes the selected architecture to PyInstaller. Do not merge two
 finished PyInstaller executables with lipo: their embedded archives do not merge.
-Check **all** Mach-O files in the bundle, not only its launcher, for exactly the selected slices.
-The app uses Qt's current QR scanner and includes zxing-cpp; the obsolete native
-CalinsQRReader helper is not needed by `scan_barcode()`.
+Check **all** Mach-O files in the bundle for exactly the selected slices.
+Version 0.3.0 uses the nested CalinsQRReader app for macOS camera scanning.
+The recipe selects the matching helper slice and signs the nested app.
 
 For startup checks, use the bundle executable with `--help`, then `-D` pointing
 to a fresh temporary profile and `gui --offline`. Repeat with `arch -arm64` and

@@ -70,7 +70,7 @@ from .storage import WalletStorage
 from .transaction import (Transaction, TransactionContext, TxSerialisationFormat, NO_SIGNATURE,
     XPublicKey, XPublicKeyType, XTxInput, XTxOutput)
 from .types import TxoKeyType, WaitingUpdateCallback
-from .util import (format_satoshis, get_wallet_name_from_path, profiler, timestamp_to_datetime,
+from .util import (format_satoshis, get_wallet_name_from_path, timestamp_to_datetime,
     TriggeredCallbacks)
 from .wallet_database import TxData, TxProof, TransactionCacheEntry, TransactionCache
 from .wallet_database.tables import (AccountRow, AccountTable, InvoiceTable,
@@ -81,7 +81,7 @@ from .wallet_database.tables import (AccountRow, AccountTable, InvoiceTable,
 from .wallet_database.sqlite_support import CompletionCallbackType, DatabaseContext, \
     SynchronousWriter
 
-
+from aiorpcx import TaskTimeout
 
 
 if TYPE_CHECKING:
@@ -187,7 +187,8 @@ class UTXO:
             sequence=0xffffffff,
             threshold=threshold,
             script_type=self.script_type,
-            signatures=[NO_SIGNATURE] * len(x_pubkeys),
+            signatures=[NO_SIGNATURE] * (
+                threshold if not x_pubkeys else len(x_pubkeys)),
             x_pubkeys=x_pubkeys,
             value=self.value,
             keyinstance_id=self.keyinstance_id
@@ -283,6 +284,7 @@ class AbstractAccount:
         self._utxos_lock = threading.RLock()
         self._stxos: Dict[TxoKeyType, int] = {}
         self._keypath: Dict[int, Sequence[int]] = {}
+        self._keyinstances_by_path: Dict[Tuple[int, ...], Set[int]] = {}
         self._keyinstances: Dict[int, KeyInstanceRow] = {r.keyinstance_id: r for r in keyinstance_rows}
         self._masterkey_ids: Set[int] = set(
             row.masterkey_id for row in keyinstance_rows if row.masterkey_id is not None
@@ -416,7 +418,7 @@ class AbstractAccount:
         raise NotImplementedError
 
     def get_gap_limit_for_path(self, subpath: Sequence[int]) -> int:
-        return self._subpath_gap_limits.get(subpath, 20)  # defaults to 20
+        return self._subpath_gap_limits.get(subpath, 50)  # defaults to 50
 
     def set_gap_limit_for_path(self, subpath: Sequence[int], limit: int) -> None:
         # TODO - this is an interim step towards persisting these settings via the
@@ -453,7 +455,15 @@ class AbstractAccount:
         rows = self._wallet.create_keyinstances(self._id, keyinstances)
         for i, row in enumerate(rows):
             self._keyinstances[row.keyinstance_id] = row
-            self._keypath[row.keyinstance_id] = key_allocations[i].derivation_path
+
+            derivation_path = tuple(key_allocations[i].derivation_path)
+            self._keypath[row.keyinstance_id] = derivation_path
+
+            parent_path = derivation_path[:-1]
+            self._keyinstances_by_path.setdefault(parent_path, set()).add(
+                row.keyinstance_id
+            )
+
         self._add_activated_keys(rows)
         return rows
 
@@ -501,6 +511,18 @@ class AbstractAccount:
 
             flags = row.flags | KeyInstanceFlag.IS_ACTIVE
             self._keyinstances[row.keyinstance_id] = row._replace(flags=flags)
+
+            if row.derivation_type == DerivationType.BIP32_SUBPATH:
+                derivation_data = json.loads(row.derivation_data)
+                derivation_path = tuple(derivation_data["subpath"])
+
+                self._keypath[row.keyinstance_id] = derivation_path
+
+                parent_path = derivation_path[:-1]
+                self._keyinstances_by_path.setdefault(parent_path, set()).add(
+                    row.keyinstance_id
+                )
+
             keyinstance_updates.append((flags, row.keyinstance_id))
 
         if len(keyinstance_updates):
@@ -587,7 +609,7 @@ class AbstractAccount:
 
     def is_synchronized(self) -> bool:
         return (self._synchronized_event.is_set() and
-                not (self._network and self._wallet.missing_transactions()))
+                not (self._network and self._wallet.has_missing_transactions()))
 
     def get_keystore(self) -> Optional[KeyStore]:
         if self._row.default_masterkey_id is not None:
@@ -664,7 +686,7 @@ class AbstractAccount:
             return self.type().value
         return f"{self.type().value}/{k.debug_name()}"
 
-    @profiler
+
     def _load_sync_state(self) -> None:
         self._sync_state = SyncState()
 
@@ -901,19 +923,30 @@ class AbstractAccount:
     def get_utxos(self, exclude_frozen=False, mature=False, confirmed_only=False) -> List[UTXO]:
         '''Note exclude_frozen=True checks for coin-level frozen status. '''
         mempool_height = self._wallet.get_local_height() + 1
+
         def is_spendable_utxo(utxo):
             metadata = self.get_transaction_metadata(utxo.tx_hash)
+            tx_flags = self._wallet._transaction_cache.get_flags(utxo.tx_hash)
+            is_verified = tx_flags is not None and bool(tx_flags & TxFlags.StateSettled)
+
             if exclude_frozen and self.is_frozen_utxo(utxo):
                 return False
-            if confirmed_only and metadata.height <= 0:
+
+            if confirmed_only and (metadata.height <= 0 or not is_verified):
                 return False
-            # A coin is spendable at height + COINBASE_MATURITY)
-            if mature and utxo.is_coinbase and \
-                    mempool_height < metadata.height + COINBASE_MATURITY:
-                return False
+
+            # Coinbase outputs must be verified before they can be considered mature.
+            if mature and utxo.is_coinbase:
+                if not is_verified:
+                    return False
+                if mempool_height < metadata.height + COINBASE_MATURITY:
+                    return False
+
             return True
+
         with self._utxos_lock:
-            return [ utxo for utxo in self._utxos.values() if is_spendable_utxo(utxo)]
+            return [utxo for utxo in self._utxos.values() if is_spendable_utxo(utxo)]
+
 
     def existing_active_keys(self) -> List[int]:
         with self._activated_keys_lock:
@@ -936,10 +969,20 @@ class AbstractAccount:
                 o = self._utxos[k]
                 metadata = cast(TxData, self.get_transaction_metadata(o.tx_hash))
                 metadata_height = cast(int, metadata.height)
-                if o.is_coinbase and metadata_height + COINBASE_MATURITY > \
-                        self._wallet.get_local_height():
-                    x += o.value
-                elif metadata_height > 0:
+                tx_flags = self._wallet._transaction_cache.get_flags(o.tx_hash)
+                is_verified = tx_flags is not None and bool(tx_flags & TxFlags.StateSettled)
+
+                if o.is_coinbase:
+                    # Unverified coinbase rewards must not contribute to balance.
+                    if not is_verified or metadata_height <= 0:
+                        continue
+
+                    if metadata_height + COINBASE_MATURITY > \
+                            self._wallet.get_local_height() + 1:
+                        x += o.value
+                    else:
+                        c += o.value
+                elif is_verified and metadata_height > 0:
                     c += o.value
                 else:
                     u += o.value
@@ -988,19 +1031,6 @@ class AbstractAccount:
             relevant_txos: Optional[List[Tuple[int, XTxOutput]]]) -> bool:
         with self.transaction_lock:
             return self._process_key_usage(tx_hash, tx, relevant_txos)
-
-    # def _process_key_usage(self, tx_hash: bytes, tx: Transaction) -> None:
-    #     import cProfile, pstats, io
-    #     from pstats import SortKey
-    #     pr = cProfile.Profile()
-    #     pr.enable()
-    #     self._process_key_usage2(tx_hash, tx)
-    #     pr.disable()
-    #     s = io.StringIO()
-    #     sortby = SortKey.CUMULATIVE
-    #     ps = pstats.Stats(pr, stream=s).sort_stats(sortby)
-    #     ps.print_stats()
-    #     print(s.getvalue())
 
     def _process_key_usage(self, tx_hash: bytes, tx: Transaction,
             relevant_txos: Optional[List[Tuple[int, XTxOutput]]]) -> bool:
@@ -1212,6 +1242,8 @@ class AbstractAccount:
         update_state_changes: List[Tuple[bytes, TxFlags, TxFlags]] = []
         pending_event_count = 1
 
+        needs_synchronization = False
+
         def do_post_processing() -> None:
             nonlocal update_state_changes
             self._logger.debug("set_key_history post-processing %d state changes",
@@ -1220,7 +1252,8 @@ class AbstractAccount:
                 self._wallet.trigger_callback('transaction_state_change', self._id, *state_change)
 
             self._wallet.txs_changed_event.set()
-            self.synchronize()
+            if needs_synchronization:
+                self.synchronize()
 
         def on_event_completed() -> None:
             nonlocal pending_event_count
@@ -1234,6 +1267,10 @@ class AbstractAccount:
         with self.lock:
             self._logger.debug("set_key_history key_id=%s fees=%s", keyinstance_id, tx_fees)
             key = self._keyinstances[keyinstance_id]
+            needs_synchronization = (
+                key.script_type == ScriptType.NONE and
+                (key.flags & KeyInstanceFlag.ALLOCATED_MASK) == 0
+            )
             if key.script_type == ScriptType.NONE:
                 # This is the first use of the allocated key and we update the key to reflect it.
                 self._keyinstances[keyinstance_id] = key._replace(script_type=script_type)
@@ -1248,11 +1285,11 @@ class AbstractAccount:
             # The history is in immediately usable order. Transactions are listed in ascending
             # block height (height > 0), followed by the unconfirmed (height == 0) and then
             # those with unconfirmed parents (height < 0). [ (tx_hash, tx_height), ... ]
-            self._sync_state.set_key_history(keyinstance_id, hist)
+            removed_tx_ids, added_tx_ids = self._sync_state.set_key_history(
+                keyinstance_id, hist)
 
             adds = []
             updates = []
-            unique_tx_hashes: Set[bytes] = set([])
             for tx_id, tx_height in hist:
                 tx_fee = tx_fees.get(tx_id, None)
                 data = TxData(height=tx_height, fee=tx_fee)
@@ -1278,7 +1315,6 @@ class AbstractAccount:
                         update_state_changes.append((tx_hash, entry_flags & TxFlags.STATE_MASK,
                             flags & TxFlags.STATE_MASK))
                     updates.append((tx_hash, data, None, flags))
-                unique_tx_hashes.add(tx_hash)
 
             def _completion_callback(exc_value: Any) -> None:
                 if exc_value is not None:
@@ -1298,13 +1334,14 @@ class AbstractAccount:
                     completion_callback=_completion_callback) == 0:
                         pending_event_count -= 1
 
-            for tx_id, tx_height in hist:
-                tx_hash = hex_str_to_hash(tx_id)
-                entry_flags = self._wallet._transaction_cache.get_flags(tx_hash)
-                if entry_flags & TxFlags.HasByteData == TxFlags.HasByteData:
-                    tx = self._wallet._transaction_cache.get_transaction(tx_hash)
-                    relevant_txos = self.get_relevant_txos(keyinstance_id, tx, tx_id)
-                    self.process_key_usage(tx_hash, tx, relevant_txos)
+            if removed_tx_ids or added_tx_ids:
+                for tx_id, tx_height in hist:
+                    tx_hash = hex_str_to_hash(tx_id)
+                    entry_flags = self._wallet._transaction_cache.get_flags(tx_hash)
+                    if entry_flags & TxFlags.HasByteData == TxFlags.HasByteData:
+                        tx = self._wallet._transaction_cache.get_transaction(tx_hash)
+                        relevant_txos = self.get_relevant_txos(keyinstance_id, tx, tx_id)
+                        self.process_key_usage(tx_hash, tx, relevant_txos)
 
         # Reaching this stage is the only guaranteed event in triggering post-processing.
         on_event_completed()
@@ -1314,8 +1351,15 @@ class AbstractAccount:
         with TransactionDeltaTable(self._wallet._db_context) as table:
             rows = table.read_history(self._id, domain)
 
+        tx_hashes = [ row.tx_hash for row in rows ]
+        entries = self._wallet._transaction_cache.get_entries(
+            tx_hashes=tx_hashes, require_all=False)
+        metadata_by_hash = {
+            tx_hash: entry.metadata for tx_hash, entry in entries
+        }
+
         for row in rows:
-            metadata = self._wallet._transaction_cache.get_metadata(row.tx_hash)
+            metadata = metadata_by_hash.get(row.tx_hash)
             # Signed but not cleared.
             if metadata.height is None:
                 continue
@@ -1602,14 +1646,26 @@ class AbstractAccount:
         else:
             return None
 
+        # Coinbase outputs must have a verified proof and be mature.
+        if utxo.is_coinbase:
+            tx_flags = self._wallet._transaction_cache.get_flags(utxo.tx_hash)
+            if tx_flags is None or not (tx_flags & TxFlags.StateSettled):
+                return None
+
+            metadata = self.get_transaction_metadata(utxo.tx_hash)
+            mempool_height = self._wallet.get_local_height() + 1
+            if mempool_height < metadata.height + COINBASE_MATURITY:
+                return None
+
         inputs = [utxo.to_tx_input(self)]
         # TODO(rt12) BACKLOG does CPFP need to pay to the parent's output script? If not fix.
         # NOTE: Typing does not work well with attrs and subclasses attributes.
-        outputs = [XTxOutput(tx_output.value - fee, utxo.script_pubkey, # type: ignore
+        outputs = [XTxOutput(tx_output.value - fee, utxo.script_pubkey,
             utxo.script_type, self.get_xpubkeys_for_id(utxo.keyinstance_id))]
         locktime = self._wallet.get_local_height()
         # note: no need to call tx.BIP_LI01_sort() here - single input/output
         return Transaction.from_io(inputs, outputs, locktime=locktime)
+
 
     def can_sign(self, tx: Transaction) -> bool:
         if tx.is_complete():
@@ -1723,7 +1779,7 @@ class AbstractAccount:
         self._logger.debug("fetching input transaction %s from network", txid)
         try:
             tx_hex = self._network.request_and_wait('blockchain.transaction.get', [ txid ])
-        except aiorpcx.jsonrpc.RPCError:
+        except (aiorpcx.jsonrpc.RPCError, TaskTimeout):
             self._logger.exception("failed retrieving transaction")
             return None
         else:
@@ -1938,6 +1994,9 @@ class AbstractAccount:
         # accounts.
         return True
 
+    def can_create_unsigned_transactions(self) -> bool:
+        return self.can_spend()
+
 
 class SimpleAccount(AbstractAccount):
     # wallet with a single keystore
@@ -1981,6 +2040,9 @@ class ImportedAddressAccount(ImportedAccountBase):
     def can_spend(self) -> bool:
         return False
 
+    def can_create_unsigned_transactions(self) -> bool:
+        return True
+
     def can_import_privkey(self):
         return False
 
@@ -2023,6 +2085,9 @@ class ImportedAddressAccount(ImportedAccountBase):
 
     def get_public_keys_for_id(self, keyinstance_id: int) -> List[PublicKey]:
         return [ ]
+
+    def get_xpubkeys_for_id(self, keyinstance_id: int) -> List[XPublicKey]:
+        return []
 
     def get_enabled_script_types(self) -> Sequence[ScriptType]:
         return (ScriptType.P2PKH,)
@@ -2147,13 +2212,32 @@ class DeterministicAccount(AbstractAccount):
         for row in keyinstance_rows:
             derivation_data = json.loads(row.derivation_data)
             assert row.derivation_type == DerivationType.BIP32_SUBPATH
-            self._keypath[row.keyinstance_id] = tuple(derivation_data["subpath"])
+
+            derivation_path = tuple(derivation_data["subpath"])
+            self._keypath[row.keyinstance_id] = derivation_path
+
+            parent_path = derivation_path[:-1]
+            self._keyinstances_by_path.setdefault(parent_path, set()).add(
+                row.keyinstance_id
+            )
 
     def _unload_keys(self, key_ids: Set[int]) -> None:
         for key_id in key_ids:
-            if key_id in self._keypath:
+            derivation_path = self._keypath.get(key_id)
+            if derivation_path is not None:
+                parent_path = tuple(derivation_path[:-1])
+
+                key_ids_for_path = self._keyinstances_by_path.get(parent_path)
+                if key_ids_for_path is not None:
+                    key_ids_for_path.discard(key_id)
+
+                    if not key_ids_for_path:
+                        del self._keyinstances_by_path[parent_path]
+
                 del self._keypath[key_id]
+
         super()._unload_keys(key_ids)
+
 
     def get_next_derivation_index(self, derivation_path: Sequence[int]) -> int:
         with self.lock:
@@ -2191,21 +2275,29 @@ class DeterministicAccount(AbstractAccount):
         def _is_fresh_key(keyinstance: KeyInstanceRow) -> bool:
             return (keyinstance.script_type == ScriptType.NONE and
                 (keyinstance.flags & KeyInstanceFlag.ALLOCATED_MASK) == 0)
-        parent_depth = len(derivation_parent)
-        candidates = [ key for key in self._keyinstances.values()
-            if len(self._keypath[key.keyinstance_id]) == parent_depth+1
-            and self._keypath[key.keyinstance_id][:parent_depth] == derivation_parent ]
+
+        parent_path = tuple(derivation_parent)
+
+        candidates = []
+        for key_id in self._keyinstances_by_path.get(parent_path, set()):
+            keyinstance = self._keyinstances.get(key_id)
+            if keyinstance is not None:
+                candidates.append(keyinstance)
+
         # Order keys from newest to oldest and work out how many in front are unused/fresh.
         keys = sorted(candidates, key=lambda v: -v.keyinstance_id)
         newest_to_oldest = list(itertools.takewhile(_is_fresh_key, keys))
+
         # Provide them in the more usable oldest to newest form.
         return list(reversed(newest_to_oldest))
 
     async def _synchronize_chain(self, derivation_parent: Sequence[int], wanted: int) -> None:
         path_keystore = cast(DerivablePaths, self.get_keystore())
         existing_count = path_keystore.get_next_index(derivation_parent)
-        fresh_count = len(self.get_existing_fresh_keys(derivation_parent))
-        self.get_fresh_keys(derivation_parent, wanted)
+        fresh_keys = self.get_existing_fresh_keys(derivation_parent)
+        fresh_count = len(fresh_keys)
+        if fresh_count < wanted:
+            self.create_keys(wanted - fresh_count, derivation_parent, ScriptType.NONE)
         self._logger.info(
             f'derivation {derivation_parent} has {existing_count:,d} keys, {fresh_count:,d} fresh')
 
@@ -2903,6 +2995,11 @@ class Wallet(TriggeredCallbacks):
         with TransactionDeltaTable(self.get_db_context()) as table:
             return table.read_transaction_value(tx_hash, account_id)
 
+    def get_transaction_deltas_many(self, tx_hashes: Sequence[bytes]) \
+            -> Dict[bytes, List[TransactionDeltaSumRow]]:
+        with TransactionDeltaTable(self.get_db_context()) as table:
+            return table.read_transaction_values(tx_hashes)
+
     def read_wallet_events(self, mask: WalletEventFlag=WalletEventFlag.NONE) \
             -> List[WalletEventRow]:
         with WalletEventTable(self.get_db_context()) as table:
@@ -2956,11 +3053,15 @@ class Wallet(TriggeredCallbacks):
         '''Returns a set of tx_hashes.'''
         return self._transaction_cache.get_unsynced_hashes()
 
+    def has_missing_transactions(self) -> bool:
+        return self._transaction_cache.has_unsynced_transactions()
+
     def unverified_transactions(self) -> Dict[bytes, int]:
         '''Returns a map of tx_hash to tx_height.'''
         results = self._transaction_cache.get_unverified_entries(self.get_local_height())
-        self._logger.debug("unverified_transactions: %s", [hash_to_hex_str(r[0]) for r in results])
+        self._logger.debug("unverified_transactions: %d", len(results))
         return { t[0]: cast(int, t[1].metadata.height) for t in results }
+
 
     # Also called by network.
     def add_transaction(self, tx_hash: bytes, tx: Transaction, flags: TxFlags,
@@ -3003,6 +3104,109 @@ class Wallet(TriggeredCallbacks):
 
         attempt_callback()
 
+
+
+    def add_transactions(self, transactions: List[Tuple[bytes, Transaction, TxFlags]],
+            external: bool=False) -> None:
+        """Add or update multiple transactions while preserving per-transaction callbacks."""
+        if self._stopped:
+            return
+
+        # Deduplicate while preserving order, matching the cache batch behavior.
+        unique_transactions = []
+        seen_hashes = set()
+        for tx_hash, tx, flags in transactions:
+            if tx_hash in seen_hashes:
+                continue
+            seen_hashes.add(tx_hash)
+            unique_transactions.append((tx_hash, tx, flags))
+
+        if not unique_transactions:
+            return
+
+        transaction_states = []
+        for tx_hash, tx, flags in unique_transactions:
+            transaction_states.append({
+                'tx_hash': tx_hash,
+                'tx': tx,
+                'flags': flags,
+                'involved_account_ids': set(),
+                'database_complete': False,
+                'processing_complete': False,
+                'event_sent': False,
+            })
+
+        checklist_lock = threading.Lock()
+        next_event_index = 0
+
+        def _collect_completed_events():
+            nonlocal next_event_index
+
+            completed_events = []
+            with checklist_lock:
+                while next_event_index < len(transaction_states):
+                    state = transaction_states[next_event_index]
+                    if not (state['database_complete'] and state['processing_complete']):
+                        break
+
+                    state['event_sent'] = True
+                    completed_events.append(state)
+                    next_event_index += 1
+
+            for state in completed_events:
+                tx_hash = state['tx_hash']
+                tx = state['tx']
+                involved_account_ids = state['involved_account_ids']
+                tx_id = hash_to_hex_str(tx_hash)
+                self._logger.debug(
+                    "wallet.add_transactions: %s = %s",
+                    tx_id,
+                    involved_account_ids
+                )
+                self.trigger_callback(
+                    'transaction_added',
+                    tx_hash,
+                    tx,
+                    involved_account_ids,
+                    external
+                )
+
+        def _completion_callback(exc_value: Any) -> None:
+            if exc_value is not None:
+                raise exc_value # pylint: disable=raising-bad-type
+
+            with checklist_lock:
+                for state in transaction_states:
+                    state['database_complete'] = True
+
+            _collect_completed_events()
+
+        cache_transactions = [
+            (tx_hash, tx, flags)
+            for tx_hash, tx, flags in unique_transactions
+        ]
+
+        self._transaction_cache.add_transactions(
+            cache_transactions,
+            completion_callback=_completion_callback
+        )
+
+        # Preserve the existing per-transaction, per-account key-usage processing.
+        for state in transaction_states:
+            tx_hash = state['tx_hash']
+            tx = state['tx']
+
+            for account in self._accounts.values():
+                if account.process_key_usage(tx_hash, tx, None):
+                    state['involved_account_ids'].add(account.get_id())
+
+            with checklist_lock:
+                state['processing_complete'] = True
+
+            _collect_completed_events()
+
+
+
     # Called by network.
     def add_transaction_proof(self, tx_hash: bytes, height: int, timestamp: int, position: int,
             proof_position: int, proof_branch: Sequence[bytes]) -> None:
@@ -3034,39 +3238,93 @@ class Wallet(TriggeredCallbacks):
         proof = TxProof(proof_position, proof_branch)
         self._transaction_cache.update_proof(tx_hash, proof)
 
-        # Build BEEF immediately after the proof is stored.
-        try:
-            from electrumsv import verification_utils
+        # Build BEEF immediately after the proof is stored. (disabled to improve restore from seed of large wallets)
+        #try:
+            #from electrumsv import verification_utils
 
-            for account in self._accounts.values():
-                try:
-                    tx = account.get_transaction(tx_hash)
-                    if tx is None:
-                        continue
+            #for account in self._accounts.values():
+                #try:
+                    #tx = account.get_transaction(tx_hash)
+                    #if tx is None:
+                        #continue
 
-                    verification_utils.build_beef(
-                        tx,
-                        account=account,
-                        slim=False,
-                    )
+                    #verification_utils.build_beef(
+                        #tx,
+                        #account=account,
+                        #slim=False,
+                    #)
 
-                    break
+                    #break
 
-                except Exception:
-                    self._logger.exception(
-                        "Failed to build BEEF for account %d",
-                        account.get_id(),
-                    )
+                #except Exception:
+                    #self._logger.exception(
+                        #"Failed to build BEEF for account %d",
+                        #account.get_id(),
+                    #)
 
-        except Exception:
-            self._logger.exception(
-                "Automatic BEEF build failed for %s",
-                tx_id,
-            )
+        #except Exception:
+            #self._logger.exception(
+                #"Automatic BEEF build failed for %s",
+                #tx_id,
+            #)
 
         height, conf, _timestamp = self.get_tx_height(tx_hash)
         self._logger.debug("add_transaction_proof %d %d %d", height, conf, timestamp)
         self.trigger_callback('verified', tx_hash, height, conf, timestamp)
+
+
+    # Called by network.
+    def add_transaction_proofs(self,
+            proofs: Sequence[Tuple[bytes, int, int, int, int, Sequence[bytes]]]) -> None:
+        if self._stopped:
+            self._logger.debug("add_transaction_proofs on stopped wallet")
+            return
+
+        updates = []
+        accepted = []
+        seen_hashes = set()
+
+        for tx_hash, height, timestamp, position, proof_position, proof_branch in proofs:
+            tx_id = hash_to_hex_str(tx_hash)
+
+            if tx_hash in seen_hashes:
+                continue
+            seen_hashes.add(tx_hash)
+
+            # Ensure we are not verifying transactions multiple times.
+            entry = self._transaction_cache.get_entry(tx_hash, TxFlags.StateCleared)
+
+            if entry is None:
+                entry = self._transaction_cache.get_entry(
+                    tx_hash, TxFlags.STATE_UNCLEARED_MASK)
+                assert entry is not None, f"expected uncleared tx {tx_id}"
+
+                if entry.flags & TxFlags.HasByteData != 0:
+                    self._logger.debug("Fast_tracking entry to StateSettled: %r", entry)
+                else:
+                    self._logger.error(
+                        "Transaction bytedata absent for %s %r", tx_id, entry)
+                    continue
+
+            flags = TxFlags.HasHeight | TxFlags.HasPosition | TxFlags.StateSettled
+            metadata = TxData(height=height, position=position)
+            proof = TxProof(proof_position, proof_branch)
+
+            updates.append((tx_hash, metadata, flags, proof))
+            accepted.append((tx_hash, height, timestamp))
+
+        if not updates:
+            return
+
+        self._transaction_cache.update_proofs_with_metadata(updates)
+
+        # Preserve the existing verified callback for every accepted transaction.
+        for tx_hash, _height, timestamp in accepted:
+            height, conf, _timestamp = self.get_tx_height(tx_hash)
+            self._logger.debug(
+                "add_transaction_proofs %d %d %d", height, conf, timestamp)
+            self.trigger_callback('verified', tx_hash, height, conf, timestamp)
+
 
 
     def _build_beef_after_proof(self, tx_hash: bytes) -> None:
@@ -3122,7 +3380,7 @@ class Wallet(TriggeredCallbacks):
         """
         from .verification_utils import CACHE, build_beef
 
-        print("\n========== BEEF EXPORT TEST ==========")
+        print("\n========== BEEF EXPORT ==========")
 
         # Get the account's currently active UTXOs.
         utxos = account.get_utxos()

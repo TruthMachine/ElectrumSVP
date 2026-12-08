@@ -1,3 +1,4 @@
+
 {
     "electrumx.gorillapool.io": {
         "pruning": "-",
@@ -37,11 +38,22 @@
     },
     "esv.bitails.io": {
         "pruning": "-",
-        "s": "50002",        
+        "s": "50002",
         "version": "1.4"
     },
-
     "bsv.aftrek.org": {
+        "pruning": "-",
+        "s": "50002",
+        "t": "50001",
+        "version": "1.4"
+    },
+    "electrum.api.sv": {
+        "pruning": "-",
+        "s": "50002",
+        "t": "50001",
+        "version": "1.4"
+    },
+    "neptune.api.sv": {
         "pruning": "-",
         "s": "50002",
         "t": "50001",
