@@ -13,7 +13,7 @@ from electrumsv.wallet_database.tables import (
     AccountRow, KeyInstanceRow, TransactionOutputRow, TxData
 )
 
-from electrumsv.bitcoin import COINBASE_MATURITY
+from electrumsv.chain_support import CoinbaseStatus
 
 
 class CustomAccount(AbstractAccount):
@@ -244,21 +244,22 @@ def test_coinbase_balance_requires_verification(mocker) -> None:
 
     wallet = MockWallet()
     wallet.get_local_height = lambda: 150
+    wallet.get_coinbase_status = unittest.mock.Mock(return_value=CoinbaseStatus.UNVERIFIED)
 
     account = CustomAccount(wallet, account_row, keyinstance_rows, transactionoutput_rows)
 
     wallet._transaction_cache.get_metadata.return_value = TxData(height=100)
 
-    # A coinbase output without a valid proof must remain unconfirmed.
+    # A coinbase output without a valid proof is excluded from balance.
     wallet._transaction_cache.get_flags.return_value = TxFlags.StateCleared
-    assert account.get_balance() == (0, 200, 0)
+    assert account.get_balance() == (0, 0, 0)
 
     # A verified coinbase output that has not matured is unmatured.
-    wallet._transaction_cache.get_flags.return_value = TxFlags.StateSettled
+    wallet.get_coinbase_status.return_value = CoinbaseStatus.IMMATURE
     assert account.get_balance() == (0, 0, 200)
 
     # Once the coinbase output has matured, it becomes confirmed.
-    wallet.get_local_height = lambda: 100 + COINBASE_MATURITY
+    wallet.get_coinbase_status.return_value = CoinbaseStatus.MATURE
     assert account.get_balance() == (200, 0, 0)
 
 
@@ -290,6 +291,7 @@ def test_get_utxos_requires_verified_mature_coinbase(mocker) -> None:
 
     wallet = MockWallet()
     wallet.get_local_height = lambda: 150
+    wallet.get_coinbase_status = unittest.mock.Mock(return_value=CoinbaseStatus.UNVERIFIED)
 
     account = CustomAccount(wallet, account_row, keyinstance_rows, transactionoutput_rows)
 
@@ -307,12 +309,13 @@ def test_get_utxos_requires_verified_mature_coinbase(mocker) -> None:
 
     # Verification alone does not make an immature coinbase spendable.
     tx_flags[TX_HASH_1] = TxFlags.StateSettled
+    wallet.get_coinbase_status.return_value = CoinbaseStatus.IMMATURE
     utxos = account.get_utxos(mature=True)
     assert [(u.tx_hash, u.out_index) for u in utxos] == [(TX_HASH_2, 0)]
 
-    # At the next block height where 100 confirmations are available,
-    # the verified coinbase output becomes spendable.
+    # A mature verified coinbase output becomes spendable.
     wallet.get_local_height = lambda: 199
+    wallet.get_coinbase_status.return_value = CoinbaseStatus.MATURE
     utxos = account.get_utxos(mature=True)
     assert set((u.tx_hash, u.out_index) for u in utxos) == {
         (TX_HASH_1, 0),
@@ -347,6 +350,7 @@ def test_cpfp_coinbase_requires_verified_maturity_but_allows_unconfirmed(mocker)
 
     wallet = MockWallet()
     wallet.get_local_height = lambda: 150
+    wallet.get_coinbase_status = unittest.mock.Mock(return_value=CoinbaseStatus.UNVERIFIED)
 
     account = CustomAccount(wallet, account_row, keyinstance_rows, transactionoutput_rows)
 
@@ -378,11 +382,13 @@ def test_cpfp_coinbase_requires_verified_maturity_but_allows_unconfirmed(mocker)
 
     # A verified but immature coinbase output must still be rejected.
     tx_flags[TX_HASH_1] = TxFlags.StateSettled
+    wallet.get_coinbase_status.return_value = CoinbaseStatus.IMMATURE
     assert account.cpfp(coinbase_tx, 10) is None
     from_io.assert_not_called()
 
     # Once mature, a verified coinbase output can be used for CPFP.
     wallet.get_local_height = lambda: 199
+    wallet.get_coinbase_status.return_value = CoinbaseStatus.MATURE
     assert account.cpfp(coinbase_tx, 10) == "child transaction"
     from_io.assert_called_once()
 

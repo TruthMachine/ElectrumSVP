@@ -43,12 +43,13 @@ import weakref
 import aiorpcx
 import attr
 from bitcoinx import (Address, PrivateKey, PublicKey, hash_to_hex_str, hash160, hex_str_to_hash,
-    MissingHeader, Ops, P2MultiSig_Output, P2PK_Output, P2SH_Address, pack_byte, push_item, Script)
+    MissingHeader, Ops, PackingError, P2MultiSig_Output, P2PK_Output, P2SH_Address, pack_byte, push_item, Script)
 from bitcoinx import Bitcoin, P2PKH_Address
 
 from . import coinchooser
 from .app_state import app_state
 from .bitcoin import compose_chain_string, COINBASE_MATURITY, ScriptTemplate
+from .chain_support import ChainTip, CoinbaseStatus
 from .constants import (AccountType, CHANGE_SUBPATH, DEFAULT_TXDATA_CACHE_SIZE_MB, DerivationType,
     KeyInstanceFlag, KeystoreTextType, MAXIMUM_TXDATA_CACHE_SIZE_MB, MINIMUM_TXDATA_CACHE_SIZE_MB,
     RECEIVING_SUBPATH, ScriptType, TransactionOutputFlag, TxFlags, WalletEventFlag,
@@ -73,7 +74,7 @@ from .types import TxoKeyType, WaitingUpdateCallback
 from .util import (format_satoshis, get_wallet_name_from_path, timestamp_to_datetime,
     TriggeredCallbacks)
 from .wallet_database import TxData, TxProof, TransactionCacheEntry, TransactionCache
-from .wallet_database.tables import (AccountRow, AccountTable, InvoiceTable,
+from .wallet_database.tables import (AccountRow, AccountTable, DataPackingError, InvoiceTable,
     KeyInstanceRow, KeyInstanceTable, MasterKeyRow, MasterKeyTable, TransactionTable,
     TransactionOutputTable, TransactionOutputRow, TransactionDeltaTable, TransactionDeltaRow,
     TransactionDeltaSumRow, PaymentRequestTable, PaymentRequestRow, WalletEventRow,
@@ -922,8 +923,6 @@ class AbstractAccount:
 
     def get_utxos(self, exclude_frozen=False, mature=False, confirmed_only=False) -> List[UTXO]:
         '''Note exclude_frozen=True checks for coin-level frozen status. '''
-        mempool_height = self._wallet.get_local_height() + 1
-
         def is_spendable_utxo(utxo):
             metadata = self.get_transaction_metadata(utxo.tx_hash)
             tx_flags = self._wallet._transaction_cache.get_flags(utxo.tx_hash)
@@ -935,11 +934,11 @@ class AbstractAccount:
             if confirmed_only and (metadata.height <= 0 or not is_verified):
                 return False
 
-            # Coinbase outputs must be verified before they can be considered mature.
-            if mature and utxo.is_coinbase:
-                if not is_verified:
+            if utxo.is_coinbase and (mature or confirmed_only):
+                status = self._wallet.get_coinbase_status(utxo.tx_hash)
+                if status is CoinbaseStatus.UNVERIFIED:
                     return False
-                if mempool_height < metadata.height + COINBASE_MATURITY:
+                if mature and status is not CoinbaseStatus.MATURE:
                     return False
 
             return True
@@ -973,14 +972,10 @@ class AbstractAccount:
                 is_verified = tx_flags is not None and bool(tx_flags & TxFlags.StateSettled)
 
                 if o.is_coinbase:
-                    # Unverified coinbase rewards must not contribute to balance.
-                    if not is_verified or metadata_height <= 0:
-                        continue
-
-                    if metadata_height + COINBASE_MATURITY > \
-                            self._wallet.get_local_height() + 1:
+                    status = self._wallet.get_coinbase_status(o.tx_hash)
+                    if status is CoinbaseStatus.IMMATURE:
                         x += o.value
-                    else:
+                    elif status is CoinbaseStatus.MATURE:
                         c += o.value
                 elif is_verified and metadata_height > 0:
                     c += o.value
@@ -1474,6 +1469,11 @@ class AbstractAccount:
         if not utxos:
             raise NotEnoughFunds()
 
+        for utxo in utxos:
+            if utxo.is_coinbase and (
+                    self._wallet.get_coinbase_status(utxo.tx_hash) is not CoinbaseStatus.MATURE):
+                raise NotEnoughFunds()
+
         if fixed_fee is None and config.fee_per_kb() is None:
             raise Exception('Dynamic fee estimates not available')
 
@@ -1646,16 +1646,9 @@ class AbstractAccount:
         else:
             return None
 
-        # Coinbase outputs must have a verified proof and be mature.
-        if utxo.is_coinbase:
-            tx_flags = self._wallet._transaction_cache.get_flags(utxo.tx_hash)
-            if tx_flags is None or not (tx_flags & TxFlags.StateSettled):
-                return None
-
-            metadata = self.get_transaction_metadata(utxo.tx_hash)
-            mempool_height = self._wallet.get_local_height() + 1
-            if mempool_height < metadata.height + COINBASE_MATURITY:
-                return None
+        if utxo.is_coinbase and (
+                self._wallet.get_coinbase_status(utxo.tx_hash) is not CoinbaseStatus.MATURE):
+            return None
 
         inputs = [utxo.to_tx_input(self)]
         # TODO(rt12) BACKLOG does CPFP need to pay to the parent's output script? If not fix.
@@ -1689,6 +1682,7 @@ class AbstractAccount:
         if self.is_watching_only():
             return
 
+        self._wallet.check_coinbase_inputs(tx)
         if tx_context is None:
             tx_context = TransactionContext()
 
@@ -3030,6 +3024,61 @@ class Wallet(TriggeredCallbacks):
     def get_transaction_cache(self) -> TransactionCache:
         return self._transaction_cache
 
+    def get_chain_tip(self) -> Optional[ChainTip]:
+        """Use the selected network chain, or the exact saved tip when offline.
+
+        A stored height alone is insufficient to establish reward maturity. Never substitute
+        an unrelated longest chain for a missing saved offline tip.
+        """
+        if self._network is not None:
+            chain = self._network.chain()
+            if chain is None:
+                return None
+            try:
+                header = chain.header_at_height(chain.height)
+            except MissingHeader:
+                return None
+            return ChainTip(chain, header.height, header.hash)
+        if self._last_load_hash is None or app_state.headers is None:
+            return None
+        # Older SVP wrote raw hash hex, while load_state reads display-order hex.
+        for candidate in (self._last_load_hash, self._last_load_hash[::-1]):
+            chain, height = app_state.headers.lookup(candidate)
+            if chain is not None and height == self._last_load_height:
+                return ChainTip(chain, height, candidate)
+        return None
+
+    def get_coinbase_status(self, tx_hash: bytes, tip: Optional[ChainTip]=None) -> CoinbaseStatus:
+        tip = self.get_chain_tip() if tip is None else tip
+        metadata = self._transaction_cache.get_metadata(tx_hash)
+        flags = self._transaction_cache.get_flags(tx_hash) or TxFlags.Unset
+        if (tip is None or metadata is None or metadata.position != 0 or
+                not flags & TxFlags.StateSettled):
+            return CoinbaseStatus.UNVERIFIED
+        try:
+            proof = self._transaction_cache.get_proof(tx_hash)
+        except (DataPackingError, PackingError):
+            return CoinbaseStatus.UNVERIFIED
+        if not tip.contains(tx_hash, metadata, proof):
+            return CoinbaseStatus.UNVERIFIED
+        if tip.height + 1 >= metadata.height + COINBASE_MATURITY:
+            return CoinbaseStatus.MATURE
+        return CoinbaseStatus.IMMATURE
+
+    def check_coinbase_inputs(self, tx: Transaction) -> None:
+        """Recheck known direct coinbase inputs before invoking any signer."""
+        for tx_hash in {txin.prev_hash for txin in tx.inputs if not txin.is_coinbase()}:
+            metadata = self._transaction_cache.get_metadata(tx_hash)
+            if metadata is None or metadata.position not in (None, 0):
+                continue
+            if metadata.position is None:
+                parent = self._transaction_cache.get_transaction(tx_hash)
+                if parent is None or not parent.is_coinbase():
+                    continue
+            if self.get_coinbase_status(tx_hash) is not CoinbaseStatus.MATURE:
+                raise ValueError(_('A mining reward input is unverified or immature on the '
+                    'selected chain. Refresh chain data before retrying.'))
+
     def get_tx_height(self, tx_hash: bytes) -> Tuple[int, int, Union[int, bool]]:
         """ return the height and timestamp of a verified transaction. """
         metadata = self._transaction_cache.get_metadata(tx_hash)
@@ -3594,16 +3643,14 @@ class Wallet(TriggeredCallbacks):
         chain_tip_hash = self._last_load_hash
 
         if self._network is not None:
-            chain_obj = self._network.chain()  # call it
-            if callable(chain_obj):
-                chain_obj = chain_obj()         # if chain() returned a function, call it
-            if chain_obj is not None and hasattr(chain_obj, 'tip') and chain_obj.tip is not None:
-                chain_tip = chain_obj.tip
-                local_height = getattr(chain_tip, 'height', local_height)
-                chain_tip_hash = getattr(chain_tip, 'hash', chain_tip_hash)
+            tip = self.get_chain_tip()
+            if tip is not None:
+                local_height = tip.height
+                chain_tip_hash = tip.block_hash
 
         self._storage.put('stored_height', local_height)
-        self._storage.put('last_tip_hash', chain_tip_hash.hex() if chain_tip_hash else None)
+        self._storage.put('last_tip_hash',
+            hash_to_hex_str(chain_tip_hash) if chain_tip_hash else None)
 
         for account in self.get_accounts():
             account.stop()
