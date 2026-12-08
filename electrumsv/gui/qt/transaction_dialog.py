@@ -25,6 +25,7 @@
 
 import concurrent
 import copy
+from threading import Event
 import datetime
 import enum
 from functools import partial
@@ -64,7 +65,7 @@ from .constants import UIBroadcastSource
 from .util import (Buttons, ButtonsLineEdit, ColorScheme, FormSectionWidget, MessageBox,
     MessageBoxMixin, MyTreeWidget, read_QIcon, WaitingDialog)
 
-from electrumsv.exceptions import PreviousTransactionsMissingException
+from electrumsv.exceptions import PreviousTransactionsMissingException, UserCancelled
 
 
 logger = logs.get_logger("tx-dialog")
@@ -72,7 +73,7 @@ logger = logs.get_logger("tx-dialog")
 
 
 def _retrieve_previous_transactions(account: AbstractAccount, tx: Transaction,
-        tx_context) -> Dict[bytes, Transaction]:
+        tx_context, stopped: Event) -> Dict[bytes, Transaction]:
     # Remove cached parent transactions that don't match their dictionary keys.
     tx_context.prev_txs = {
         tx_hash: prev_tx
@@ -80,10 +81,21 @@ def _retrieve_previous_transactions(account: AbstractAccount, tx: Transaction,
         if prev_tx.hash() == tx_hash
     }
 
+    # Keep one input per parent in this retrieval-only copy. Missing parents are retried
+    # only on request, even when several inputs spend from the same parent.
+    distinct_inputs = {}
+    for txin in tx.inputs:
+        if not txin.is_coinbase():
+            distinct_inputs.setdefault(txin.prev_hash, txin)
+    tx.inputs = list(distinct_inputs.values())
+
+    def stop_after_close(*_args):
+        if stopped.is_set():
+            raise UserCancelled()
+
     try:
-        account.obtain_previous_transactions(tx, tx_context)
-    except PreviousTransactionsMissingException:
-        # Keep any parent transactions that were retrieved successfully.
+        account.obtain_previous_transactions(tx, tx_context, update_cb=stop_after_close)
+    except (PreviousTransactionsMissingException, UserCancelled):
         pass
 
     return {
@@ -165,6 +177,7 @@ class TxDialog(QDialog, MessageBoxMixin):
         self._prompt_if_unsaved = prompt_if_unsaved
         self._saved = False
         self._closed = False
+        self._input_lookup_stopped = Event()
         self._inspected_parents = {}
         self._previous_transactions_future = None
         self._previous_transactions_running = False
@@ -282,6 +295,7 @@ class TxDialog(QDialog, MessageBoxMixin):
         self._retry_input_lookup.setEnabled(False)
         self._previous_transactions_future = app_state.app.run_in_thread(
             _retrieve_previous_transactions, self._account, tx, tx_context,
+            self._input_lookup_stopped,
             on_done=self._on_previous_transactions_retrieved)
 
     def _on_previous_transactions_retrieved(self, future) -> None:
@@ -303,6 +317,7 @@ class TxDialog(QDialog, MessageBoxMixin):
 
     def _on_dialog_finished(self, result: int) -> None:
         self._closed = True
+        self._input_lookup_stopped.set()
         if self._previous_transactions_future is not None:
             self._previous_transactions_future.cancel()
 

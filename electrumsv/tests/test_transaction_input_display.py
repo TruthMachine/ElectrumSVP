@@ -54,3 +54,43 @@ def test_transaction_input_labels_require_outpoint_ownership(gui, monkeypatch):
 
     assert view._inspected_input_total == 3000
     assert all(txin.value is None for txin in txins)
+
+
+def test_previous_input_retrieval_deduplicates_and_checks_for_close():
+    from threading import Event
+    from bitcoinx import Script
+    from electrumsv.gui.qt.transaction_dialog import _retrieve_previous_transactions
+    from electrumsv.transaction import Transaction, TransactionContext, XTxInput
+    from electrumsv.wallet import AbstractAccount
+
+    hashes = (b'a' * 32, b'b' * 32, b'c' * 32)
+    inputs = [XTxInput(tx_hash, 0, Script(), 0xffffffff)
+        for tx_hash in (hashes[0], hashes[0], *hashes[1:])]
+    stopped = Event()
+    downloaded = []
+
+    def request(tx_hash):
+        downloaded.append(tx_hash)
+        if tx_hash == hashes[1]:
+            stopped.set()
+        return None
+
+    account = Mock()
+    account.have_transaction_data.return_value = False
+    account._external_transaction_request.side_effect = request
+    account.obtain_previous_transactions.side_effect = (
+        lambda tx, context, update_cb: AbstractAccount.obtain_previous_transactions(
+            account, tx, context, update_cb)
+    )
+    assert _retrieve_previous_transactions(
+        account, Transaction(2, inputs, [], 0), TransactionContext(), stopped
+    ) == {}
+    assert downloaded == list(hashes[:2])
+
+
+def test_malformed_parent_reply_leaves_the_input_unresolved():
+    from electrumsv.wallet import AbstractAccount
+
+    account = Mock()
+    account._network.request_and_wait.return_value = "00"
+    assert AbstractAccount._external_transaction_request(account, b'a' * 32) is None
