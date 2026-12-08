@@ -37,18 +37,18 @@ ELECTRUMX_SERVERS = [
     ('sv2.satoshi.io', 50002),
     ('sv.electrumr.sv', 50002),
     ('sv2.electrumr.sv', 50002),
-    #('neptune.api.sv', 50002),
+    ('neptune.api.sv', 50002),
     ('esv.bitails.io', 50002),
-    ('bsv.aftrek.org', 50002),
+    ##('bsv.aftrek.org', 50002),
     ('sv3.satoshi.io', 50002),
-    #('alpha-esv.api.sv', 50002),
-    #('electrum.api.sv', 50002),
+    ##('alpha-esv.api.sv', 50002),
+    ('electrum.api.sv', 50002),
     ('sv.satoshi.io', 50001),
-    ('bsv.aftrek.org', 50001),
+    ##('bsv.aftrek.org', 50001),
     ('sv2.satoshi.io', 50001),
-    #('neptune.api.sv', 50001),
-    #('electrum.api.sv', 50001),
-    #('alpha-esv.api.sv', 50001),
+    ('neptune.api.sv', 50001),
+    ##('electrum.api.sv', 50001),
+    ##('alpha-esv.api.sv', 50001),
 ]
 
 PEM_DIR = os.path.join(os.path.dirname(__file__), 'pemcerts')
@@ -298,13 +298,17 @@ def get_utxos_whatsonchain(address: str) -> List[Dict]:
 
 
 def get_utxos_electrumx_socket_fallback(
-    scripthash: str
-) -> List[Dict]:
+    scripthash: str,
+    failures: Optional[List[str]] = None
+) -> Optional[List[Dict]]:
 
     use_socks = is_tor_proxy_running(
         SOCKS5_PROXY_HOST,
         SOCKS5_PROXY_PORT
     )
+
+    if failures is None:
+        failures = []
 
     for host, port in ELECTRUMX_SERVERS:
         sock = None
@@ -351,6 +355,19 @@ def get_utxos_electrumx_socket_fallback(
 
             resp = json.loads(data.decode())
 
+            if resp.get('error') is not None:
+                rpc_error = resp['error']
+                failures.append(
+                    f"{host}:{port}: RPC error: {rpc_error}"
+                )
+                logger.warning(
+                    "ElectrumX %s:%d listunspent RPC error: %s",
+                    host,
+                    port,
+                    rpc_error
+                )
+                continue
+
             if (
                 'result' in resp
                 and isinstance(resp['result'], list)
@@ -370,12 +387,35 @@ def get_utxos_electrumx_socket_fallback(
 
                 return utxos
 
+            else:
+                error_text = (
+                    "Unexpected response: expected "
+                    "a list in 'result'"
+                )
+
+                failures.append(
+                    f"{host}:{port}: {error_text}"
+                )
+
+                logger.warning(
+                    "ElectrumX %s:%d: %s",
+                    host,
+                    port,
+                    error_text
+                )
+
         except Exception as e:
+            error_text = str(e) or type(e).__name__
+
+            failures.append(
+                f"{host}:{port}: {error_text}"
+            )
+
             logger.warning(
                 "ElectrumX %s:%d failed: %s",
                 host,
                 port,
-                e
+                error_text
             )
             continue
 
@@ -391,12 +431,12 @@ def get_utxos_electrumx_socket_fallback(
                 except Exception:
                     pass
 
-    logger.info(
-        "ElectrumX servers failed, "
-        "falling back to BananaBlocks API"
+    logger.warning(
+        "All ElectrumX servers failed: %s",
+        "; ".join(failures)
     )
 
-    return []
+    return None
 
 
 # -------------------------
@@ -476,6 +516,8 @@ def sweep_single_privkey(
     # -------------------------
     utxos: List[Dict] = []
 
+    lookup_failures = []
+
     if beef_utxos:
         for u in beef_utxos:
             u_norm = _normalize_utxo(u)
@@ -494,8 +536,12 @@ def sweep_single_privkey(
 
         # Primary source: ElectrumX
         utxos = get_utxos_electrumx_socket_fallback(
-            scripthash
+            scripthash,
+            lookup_failures
         )
+
+        if utxos is None:
+            utxos = []
 
         # First external fallback: BananaBlocks
         if not utxos:
@@ -504,9 +550,14 @@ def sweep_single_privkey(
                     source_address
                 )
             except Exception as e:
+                error_text = str(e) or type(e).__name__
+                lookup_failures.append(
+                    f"BananaBlocks: {error_text}"
+                )
+
                 logger.warning(
                     "BananaBlocks UTXO lookup failed: %s",
-                    e
+                    error_text
                 )
                 utxos = []
 
@@ -517,13 +568,25 @@ def sweep_single_privkey(
                     source_address
                 )
             except Exception as e:
+                error_text = str(e) or type(e).__name__
+                lookup_failures.append(
+                    f"WhatsonChain: {error_text}"
+                )
+
                 logger.warning(
                     "WhatsonChain UTXO lookup failed: %s",
-                    e
+                    error_text
                 )
                 utxos = []
 
     if not utxos:
+        if lookup_failures:
+            raise ValueError(
+                "Unable to confirm whether funds exist. "
+                "One or more UTXO lookup sources failed:\n\n"
+                + "\n".join(lookup_failures)
+            )
+
         raise ValueError(
             "No funds found for this key"
         )

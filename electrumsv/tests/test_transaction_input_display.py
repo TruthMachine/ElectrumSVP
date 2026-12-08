@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 import pytest
 pytest.importorskip('PyQt5')
-from PyQt5.QtWidgets import QApplication, QLabel, QTreeWidget
+from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QTreeWidget
 
 @pytest.fixture
 def gui():
@@ -26,9 +26,16 @@ def test_transaction_input_labels_require_outpoint_ownership(gui, monkeypatch):
     account.display_name.return_value = 'Hardware wallet'
     account.get_derivation_path.return_value = None  # Imported key, no BIP32 branch.
     coins = Mock(); coins.get_outputs.return_value = []
+    values = {txins[0].prev_hash: 1000}
+    def inspection_parent(tx_hash):
+        if tx_hash in values:
+            return SimpleNamespace(outputs=[SimpleNamespace(value=values[tx_hash])])
+
     view = SimpleNamespace(_account=account, _tx_hash=b'\x03' * 32,
         tx=SimpleNamespace(inputs=txins, outputs=[], is_complete=lambda: True),
-        _coin_service=coins, _input_values={0: 1000},
+        _coin_service=coins, _inspection_parent=inspection_parent,
+        _main_window=SimpleNamespace(network=object()), _previous_transactions_running=False,
+        _retry_input_lookup=QPushButton(),
         _spent_value_label=QLabel(), _received_value_label=QLabel(),
         _monospace_font=QFont(), _receiving_brush=QBrush(), _change_brush=QBrush(),
         _broken_brush=QBrush())
@@ -39,8 +46,11 @@ def test_transaction_input_labels_require_outpoint_ownership(gui, monkeypatch):
     assert inputs.topLevelItem(0).data(0, module.Roles.IS_MINE)
     assert inputs.topLevelItem(1).text(module.InputColumns.ACCOUNT) == ''
     assert not inputs.topLevelItem(1).data(0, module.Roles.IS_MINE)
-    assert view._spent_value_label.text().endswith('unknown')
+    assert view._spent_value_label.text().endswith('Unknown')
     assert all(call.args[0] == 9 for call in account.get_derivation_path.call_args_list)
-    view._input_values[1] = 2000
+    values[txins[1].prev_hash] = 2000
     inputs.clear(); module.TxDialog._update_io(view, inputs, outputs)
     assert view._spent_value_label.text().endswith('3000')
+
+    assert view._inspected_input_total == 3000
+    assert all(txin.value is None for txin in txins)

@@ -472,6 +472,43 @@ class TransactionTable(BaseWalletStore):
             db.executemany(self.UPDATE_DESCRIPTION_SQL, datas)
         self._db_context.queue_write(_write, completion_callback)
 
+
+
+    def update_proofs_with_metadata(self, entries: List[Tuple[bytes, TxData, TxFlags,
+            TxProof]], completion_callback: Optional[CompletionCallbackType]=None) -> None:
+        metadata_datas = []
+        proof_datas = []
+
+        for tx_hash, metadata, flags, proof in entries:
+            assert type(tx_hash) is bytes
+            metadata_datas.append((
+                self._apply_flags(metadata, flags),
+                metadata.height,
+                metadata.position,
+                metadata.fee,
+                metadata.date_updated,
+                tx_hash
+            ))
+            proof_datas.append((
+                self._pack_proof(proof),
+                metadata.date_updated,
+                TxFlags.HasProofData,
+                tx_hash
+            ))
+
+        size_hint = sum(len(entry[0]) for entry in proof_datas)
+
+        def _write(db: sqlite3.Connection) -> None:
+            self._logger.debug("updating %d transaction proofs with metadata",
+                len(entries))
+            db.executemany(self.UPDATE_METADATA_MANY_SQL, metadata_datas)
+            db.executemany(self.UPDATE_PROOF_SQL, proof_datas)
+
+        self._db_context.queue_write(_write, completion_callback, size_hint)
+
+
+
+
     def update_proof(self, entries: Iterable[Tuple[bytes, TxProof, int]],
             completion_callback: Optional[CompletionCallbackType]=None) -> None:
         datas = [ (self._pack_proof(proof), date_updated, TxFlags.HasProofData, tx_hash)
@@ -886,6 +923,12 @@ class TransactionDeltaTable(BaseWalletStore):
         "INNER JOIN KeyInstances AS KI ON TD.keyinstance_id = KI.keyinstance_id AND "
             "KI.account_id = ? AND TD.tx_hash = ? "
         "GROUP BY KI.account_id")
+    READ_MANY_SQL = ("SELECT TD.tx_hash, KI.account_id, TOTAL(TD.value_delta), "
+            "COUNT(TD.value_delta) "
+        "FROM TransactionDeltas AS TD "
+        "INNER JOIN KeyInstances AS KI ON TD.keyinstance_id = KI.keyinstance_id "
+        "WHERE TD.tx_hash IN ({}) "
+        "GROUP BY TD.tx_hash, KI.account_id")
     READ_ACCOUNT_TXFILTERING_SQL_1 = ("SELECT KI.account_id, TOTAL(TD.value_delta), "
             "COUNT(DISTINCT TD.tx_hash) "
         "FROM Transactions AS T "
@@ -1077,6 +1120,7 @@ class TransactionDeltaTable(BaseWalletStore):
                 self.READ_HISTORY_DOMAIN_SQL, [ account_id ], keyinstance_ids)
 
         query = self.READ_HISTORY_SQL
+
         cursor = self._db.execute(query, [account_id])
         rows = cursor.fetchall()
         cursor.close()
@@ -1115,6 +1159,30 @@ class TransactionDeltaTable(BaseWalletStore):
         rows = cursor.fetchall()
         cursor.close()
         return [ TransactionDeltaSumRow(*row) for row in rows ]
+
+    def read_transaction_values(self, tx_hashes: Sequence[bytes]) \
+            -> Dict[bytes, List[TransactionDeltaSumRow]]:
+        results: Dict[bytes, List[TransactionDeltaSumRow]] = {}
+
+        unique_tx_hashes = list(dict.fromkeys(tx_hashes))
+        batch_size = SQLITE_MAX_VARS
+
+        while unique_tx_hashes:
+            batch_tx_hashes = unique_tx_hashes[:batch_size]
+            query = self.READ_MANY_SQL.format(
+                ",".join("?" for _ in batch_tx_hashes))
+            cursor = self._db.execute(query, batch_tx_hashes)
+            rows = cursor.fetchall()
+            cursor.close()
+
+            for tx_hash, account_id, total, match_count in rows:
+                results.setdefault(tx_hash, []).append(
+                    TransactionDeltaSumRow(account_id, total, match_count))
+
+            unique_tx_hashes = unique_tx_hashes[batch_size:]
+
+        return results
+
 
     def update(self, entries: Iterable[Tuple[int, bytes, int]],
             date_updated: Optional[int]=None,

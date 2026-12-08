@@ -13,6 +13,8 @@ from electrumsv.wallet_database import (DatabaseContext, SynchronousWriter, TxDa
 from electrumsv.wallet_database.migration import create_database, update_database
 from electrumsv.wallet_database.sqlite_support import WriteEntryType
 from electrumsv.wallet_database.tables import WalletDataRow
+import threading
+
 
 logs.set_level("debug")
 
@@ -162,6 +164,8 @@ class TestWalletDataTable:
         assert byte_data is not None
         assert byte_data == v
 
+
+
     @pytest.mark.timeout(5)
     def test_delete(self):
         k = os.urandom(10).hex()
@@ -267,6 +271,46 @@ class TestTransactionCache:
         assert cache.have_transaction_data_cached(tx_hash)
         assert TxFlags.StateCleared == entry.flags & TxFlags.StateCleared
 
+
+
+
+    @pytest.mark.timeout(5)
+    def test_add_transactions_mixed(self):
+        cache = TransactionCache(self.store)
+
+        tx_1 = Transaction.from_hex(tx_hex_1)
+        tx_2 = Transaction.from_hex(tx_hex_2)
+        tx_hash_1 = tx_1.hash()
+        tx_hash_2 = tx_2.hash()
+
+        # Start with one existing transaction that has no byte data.
+        metadata = TxData(height=1295924, position=4, fee=None,
+            date_added=1, date_updated=1)
+        with SynchronousWriter() as writer:
+            cache.add([
+                (tx_hash_1, metadata, None, TxFlags.Unset, None)
+            ], completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        # Update the existing transaction and insert a new one together.
+        with SynchronousWriter() as writer:
+            cache.add_transactions([
+                (tx_hash_1, tx_1, TxFlags.StateCleared),
+                (tx_hash_2, tx_2, TxFlags.StateCleared),
+            ], completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        for tx_hash in (tx_hash_1, tx_hash_2):
+            assert cache.is_cached(tx_hash)
+            assert cache.have_transaction_data_cached(tx_hash)
+
+            entry = cache.get_entry(tx_hash)
+            assert entry is not None
+            assert entry.flags & TxFlags.HasByteData
+            assert entry.flags & TxFlags.StateCleared
+
+
+
     @pytest.mark.timeout(5)
     def test_add_then_update(self):
         cache = TransactionCache(self.store)
@@ -306,6 +350,60 @@ class TestTransactionCache:
         get_tx_hash, bytedata_get, flags_get, metadata_get = rows[0]
         assert tx_1.to_bytes() == bytedata_get
         assert flags_get & TxFlags.HasByteData != 0
+
+
+    @pytest.mark.timeout(5)
+    def test_update_proofs_with_metadata(self):
+        cache = TransactionCache(self.store)
+
+        tx_1 = Transaction.from_hex(tx_hex_1)
+        tx_2 = Transaction.from_hex(tx_hex_2)
+        tx_hash_1 = tx_1.hash()
+        tx_hash_2 = tx_2.hash()
+
+        with SynchronousWriter() as writer:
+            cache.add([
+                (tx_hash_1, TxData(fee=100), tx_1, TxFlags.StateDispatched, None),
+                (tx_hash_2, TxData(fee=200), tx_2, TxFlags.StateDispatched, None),
+            ], completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        proof_1 = TxProof(3, [b'\x11' * 32, b'\x22' * 32])
+        proof_2 = TxProof(7, [b'\x33' * 32, b'\x44' * 32])
+
+        updates = [
+            (tx_hash_1, TxData(height=900, position=3),
+                TxFlags.HasHeight | TxFlags.HasPosition | TxFlags.StateSettled, proof_1),
+            (tx_hash_2, TxData(height=901, position=7),
+                TxFlags.HasHeight | TxFlags.HasPosition | TxFlags.StateSettled, proof_2),
+        ]
+
+        with SynchronousWriter() as writer:
+            cache.update_proofs_with_metadata(updates,
+                completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        for tx_hash, tx, expected_height, expected_position, expected_fee, expected_proof in [
+                (tx_hash_1, tx_1, 900, 3, 100, proof_1),
+                (tx_hash_2, tx_2, 901, 7, 200, proof_2)]:
+            entry = cache.get_entry(tx_hash)
+            assert entry is not None
+            assert entry.metadata.height == expected_height
+            assert entry.metadata.position == expected_position
+            assert entry.metadata.fee == expected_fee
+            assert entry.flags & TxFlags.HasByteData
+            assert entry.flags & TxFlags.HasProofData
+            assert entry.flags & TxFlags.StateSettled
+            assert cache.have_transaction_data_cached(tx_hash)
+
+            assert cache.get_proof(tx_hash) == expected_proof
+
+            rows = self.store.read(tx_hashes=[tx_hash])
+            assert len(rows) == 1
+            assert rows[0][1] == tx.to_bytes()
+            assert rows[0][2] & TxFlags.HasProofData
+
+
 
     @pytest.mark.timeout(5)
     def test_delete(self):
@@ -523,6 +621,30 @@ class TestTransactionCache:
         assert their_entry.metadata == metadata
         assert their_entry.flags == flags
 
+
+    def test_get_entries_missing_hash(self):
+        cache = TransactionCache(self.store)
+
+        tx_1 = Transaction.from_hex(tx_hex_1)
+        tx_hash_1 = tx_1.hash()
+        metadata_1 = TxData(height=11)
+
+        with SynchronousWriter() as writer:
+            cache.add([
+                (tx_hash_1, metadata_1, tx_1, TxFlags.StateSettled, None)
+            ], completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        missing_hash = b"missing transaction hash"
+        results = cache.get_entries(
+            tx_hashes=[missing_hash, tx_hash_1],
+            require_all=False)
+
+        assert 1 == len(results)
+        assert tx_hash_1 == results[0][0]
+        assert metadata_1 == results[0][1].metadata
+
+
     @pytest.mark.timeout(5)
     def test_get_height(self):
         cache = TransactionCache(self.store)
@@ -537,11 +659,18 @@ class TestTransactionCache:
 
         assert 11 == cache.get_height(tx_hash_1)
 
-        cache.update_flags(tx_hash_1, TxFlags.StateCleared, TxFlags.HasByteData)
+        with SynchronousWriter() as writer:
+            cache.update_flags(tx_hash_1, TxFlags.StateCleared, TxFlags.HasByteData,
+                completion_callback=writer.get_callback())
+            assert writer.succeeded()
         assert 11 == cache.get_height(tx_hash_1)
 
-        cache.update_flags(tx_hash_1, TxFlags.StateReceived, TxFlags.HasByteData)
+        with SynchronousWriter() as writer:
+            cache.update_flags(tx_hash_1, TxFlags.StateReceived, TxFlags.HasByteData,
+                completion_callback=writer.get_callback())
+            assert writer.succeeded()
         assert None is cache.get_height(tx_hash_1)
+
 
     @pytest.mark.timeout(5)
     def test_get_unsynced_hashes(self):
@@ -550,22 +679,33 @@ class TestTransactionCache:
         tx_1 = Transaction.from_hex(tx_hex_1)
         tx_hash_1 = tx_1.hash()
         metadata_1 = TxData(height=11)
+
+        # Adding an entry without transaction bytes makes it unsynced.
         with SynchronousWriter() as writer:
             cache.add([ (tx_hash_1, metadata_1, None, TxFlags.Unset, None) ],
                 completion_callback=writer.get_callback())
             assert writer.succeeded()
 
-        results = cache.get_unsynced_hashes()
-        assert 1 == len(results)
+        assert cache.has_unsynced_transactions()
+        assert tx_hash_1 in cache.get_unsynced_hashes()
 
+        # Adding the transaction bytes clears its unsynced status.
         metadata_2 = TxData()
         with SynchronousWriter() as writer:
             cache.update([ (tx_hash_1, metadata_2, tx_1, TxFlags.HasByteData) ],
                 completion_callback=writer.get_callback())
             assert writer.succeeded()
 
-        results = cache.get_unsynced_hashes()
-        assert 0 == len(results)
+        assert not cache.has_unsynced_transactions()
+        assert cache.get_unsynced_hashes() == []
+
+        # Deleting an entry must remove it from the unsynced set.
+        with SynchronousWriter() as writer:
+            cache.delete(tx_hash_1, completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        assert not cache.has_unsynced_transactions()
+        assert cache.get_unsynced_hashes() == []
 
     def test_get_unverified_entries_too_high(self):
         cache = TransactionCache(self.store)
@@ -685,6 +825,47 @@ class TestTransactionCache:
         assert TxFlags.StateDispatched | expected_flags == n3.flags, TxFlags.to_repr(n3.flags)
 
 
+
+    @pytest.mark.timeout(5)
+    def test_update_skips_unchanged_metadata(self, monkeypatch):
+        cache = TransactionCache(self.store)
+
+        tx = Transaction.from_hex(tx_hex_1)
+        tx_hash = tx.hash()
+
+        metadata = TxData(height=1295924, position=4, fee=100,
+            date_added=1, date_updated=1)
+
+        with SynchronousWriter() as writer:
+            cache.add([
+                (tx_hash, metadata, None, TxFlags.Unset, None)
+            ], completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        entry = cache.get_entry(tx_hash)
+        assert entry is not None
+        original_date_updated = entry.metadata.date_updated
+
+        def unexpected_database_update(*args, **kwargs):
+            pytest.fail("Unchanged transaction metadata triggered a database write")
+
+        monkeypatch.setattr(cache._store, "update", unexpected_database_update)
+
+        incoming_metadata = TxData(height=1295924, position=4, fee=100)
+
+        result = cache._update([
+            (tx_hash, incoming_metadata, None,
+                TxFlags.HasHeight | TxFlags.HasPosition | TxFlags.HasFee)
+        ])
+
+        assert result == 0
+
+        entry = cache.get_entry(tx_hash)
+        assert entry is not None
+        assert entry.metadata.date_updated == original_date_updated
+
+
+
 class TestSqliteWriteDispatcher:
     @classmethod
     def setup_method(self):
@@ -748,4 +929,60 @@ class TestSqliteWriteDispatcher:
         self.dispatcher.stop()
 
         assert _write_callback_called
+
+
+    @pytest.mark.timeout(5)
+    def test_write_dispatcher_adaptive_batch_sizes(self) -> None:
+        class MockSqlite3Connection:
+            def __init__(self):
+                self.transaction_sizes = []
+                self.current_batch_size = 0
+                self.fail_initial_batch = True
+
+            def __enter__(self):
+                self.current_batch_size = 0
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                self.transaction_sizes.append(self.current_batch_size)
+                return False
+
+            def execute(self, query: str) -> None:
+                pass
+
+        connection = MockSqlite3Connection()
+        connection_requested = threading.Event()
+        allow_connection = threading.Event()
+
+        class DbContext:
+            def acquire_connection(self):
+                connection_requested.set()
+                assert allow_connection.wait(5)
+                return connection
+
+            def release_connection(self, connection):
+                pass
+
+        self.dispatcher = wallet_database.SqliteWriteDispatcher(DbContext())
+
+        assert connection_requested.wait(5)
+
+        def _write_callback(conn):
+            conn.current_batch_size += 1
+
+            # Fail the first transaction containing ten writes, only once.
+            if conn.current_batch_size == 10 and conn.fail_initial_batch:
+                conn.fail_initial_batch = False
+                raise RuntimeError("Simulated batch failure")
+
+        # Queue all entries before allowing the writer to start.
+        for _ in range(60):
+            self.dispatcher.put(WriteEntryType(_write_callback, None, 0))
+
+        allow_connection.set()
+        self.dispatcher.stop()
+
+        assert connection.transaction_sizes == (
+            [10] + [5] * 10 + [10]
+        )
 

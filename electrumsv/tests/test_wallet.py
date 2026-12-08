@@ -19,11 +19,14 @@ from electrumsv.keystore import (from_seed, from_xpub, Old_KeyStore, Multisig_Ke
 from electrumsv.networks import Net, SVMainnet, SVTestnet
 from electrumsv.storage import get_categorised_files, WalletStorage, WalletStorageInfo
 from electrumsv.wallet import (ImportedPrivkeyAccount, ImportedAddressAccount, MultisigAccount,
-    Wallet, StandardAccount, AbstractAccount)
+    Wallet, StandardAccount, AbstractAccount, DeterministicAccount)
 from electrumsv.wallet_database import DatabaseContext
 from electrumsv.wallet_database.tables import AccountRow, KeyInstanceRow, TransactionDeltaTable
 
 from .util import setup_async, tear_down_async, TEST_WALLET_PATH
+
+from electrumsv.constants import (DATABASE_EXT, DerivationType, KeystoreTextType, ScriptType,
+    StorageKind, CHANGE_SUBPATH, RECEIVING_SUBPATH, KeyInstanceFlag, TxFlags)
 
 
 class _TestableWallet(Wallet):
@@ -482,6 +485,57 @@ def test_legacy_wallet_loading(storage_info: WalletStorageInfo) -> None:
         Net.set_to(SVMainnet)
 
 
+def test_get_existing_fresh_keys_returns_newest_contiguous_fresh_keys():
+    account = DeterministicAccount.__new__(DeterministicAccount)
+
+    rows = [
+        # Receiving path: used key followed by two fresh keys.
+        KeyInstanceRow(
+            10, 1, 1, DerivationType.BIP32_SUBPATH,
+            json.dumps({"subpath": [0, 90]}),
+            ScriptType.P2PKH, KeyInstanceFlag.NONE, None
+        ),
+        KeyInstanceRow(
+            20, 1, 1, DerivationType.BIP32_SUBPATH,
+            json.dumps({"subpath": [0, 3]}),
+            ScriptType.NONE, KeyInstanceFlag.NONE, None
+        ),
+        KeyInstanceRow(
+            30, 1, 1, DerivationType.BIP32_SUBPATH,
+            json.dumps({"subpath": [0, 1]}),
+            ScriptType.NONE, KeyInstanceFlag.NONE, None
+        ),
+
+        # Change path: allocated key followed by two fresh keys.
+        KeyInstanceRow(
+            100, 1, 1, DerivationType.BIP32_SUBPATH,
+            json.dumps({"subpath": [1, 90]}),
+            ScriptType.NONE, KeyInstanceFlag.IS_PAYMENT_REQUEST, None
+        ),
+        KeyInstanceRow(
+            110, 1, 1, DerivationType.BIP32_SUBPATH,
+            json.dumps({"subpath": [1, 3]}),
+            ScriptType.NONE, KeyInstanceFlag.NONE, None
+        ),
+        KeyInstanceRow(
+            120, 1, 1, DerivationType.BIP32_SUBPATH,
+            json.dumps({"subpath": [1, 1]}),
+            ScriptType.NONE, KeyInstanceFlag.NONE, None
+        ),
+    ]
+
+    account._keyinstances = {
+        row.keyinstance_id: row for row in rows
+    }
+    account._keyinstances_by_path = {
+        (0,): {10, 20, 30, 50},  # 50 deliberately has no corresponding row
+        (1,): {100, 110, 120},
+    }
+
+    assert account.get_existing_fresh_keys((0,)) == rows[1:3]
+    assert account.get_existing_fresh_keys((1,)) == rows[4:6]
+
+
 def test_detect_used_keys(mocker):
     class MockDatabaseContext:
         def acquire_connection(self):
@@ -538,3 +592,279 @@ def test_detect_used_keys(mocker):
 #         public_key = privkey.public_key
 #         address = public_key.to_address(coin=coin).to_string()
 #         assert account.pubkeys_to_a_ddress(public_key) == address_from_string(address)
+
+
+
+
+def test_add_transactions_waits_for_database_completion(tmp_storage):
+    wallet = Wallet(tmp_storage)
+
+    class MockTransactionCache:
+        def __init__(self):
+            self.transactions = None
+            self.completion_callback = None
+
+        def add_transactions(self, transactions, completion_callback=None):
+            self.transactions = transactions
+            self.completion_callback = completion_callback
+
+    class MockAccount:
+        def __init__(self):
+            self.processed = []
+
+        def process_key_usage(self, tx_hash, tx, unused):
+            self.processed.append((tx_hash, tx))
+            return True
+
+        def get_id(self):
+            return 42
+
+    cache = MockTransactionCache()
+    account = MockAccount()
+    wallet._transaction_cache = cache
+    wallet._accounts = {42: account}
+
+    tx_hash_1 = bytes.fromhex('01' * 32)
+    tx_hash_2 = bytes.fromhex('02' * 32)
+    tx_1 = object()
+    tx_2 = object()
+
+    events = []
+
+    def on_transaction_added(event, tx_hash, tx, account_ids, external):
+        events.append((tx_hash, tx, account_ids, external))
+
+    wallet.register_callback(on_transaction_added, ['transaction_added'])
+
+    wallet.add_transactions([
+        (tx_hash_1, tx_1, TxFlags.Unset),
+        (tx_hash_2, tx_2, TxFlags.Unset),
+    ], external=True)
+
+    # Account processing has finished, but the database callback is pending.
+    assert len(account.processed) == 2
+    assert events == []
+
+    assert cache.transactions == [
+        (tx_hash_1, tx_1, TxFlags.Unset),
+        (tx_hash_2, tx_2, TxFlags.Unset),
+    ]
+
+    # Completing the database write should release both transaction events.
+    cache.completion_callback(None)
+
+    assert events == [
+        (tx_hash_1, tx_1, {42}, True),
+        (tx_hash_2, tx_2, {42}, True),
+    ]
+
+
+def test_add_transactions_handles_immediate_database_completion(tmp_storage):
+    wallet = Wallet(tmp_storage)
+
+    class MockTransactionCache:
+        def add_transactions(self, transactions, completion_callback=None):
+            self.transactions = transactions
+            # Simulate the database callback completing synchronously.
+            completion_callback(None)
+
+    class MockAccount:
+        def __init__(self):
+            self.processed = []
+
+        def process_key_usage(self, tx_hash, tx, unused):
+            self.processed.append((tx_hash, tx))
+            return True
+
+        def get_id(self):
+            return 42
+
+    cache = MockTransactionCache()
+    account = MockAccount()
+    wallet._transaction_cache = cache
+    wallet._accounts = {42: account}
+
+    tx_hash_1 = bytes.fromhex('03' * 32)
+    tx_hash_2 = bytes.fromhex('04' * 32)
+    tx_1 = object()
+    tx_2 = object()
+
+    events = []
+
+    def on_transaction_added(event, tx_hash, tx, account_ids, external):
+        events.append((tx_hash, tx, account_ids, external))
+
+    wallet.register_callback(on_transaction_added, ['transaction_added'])
+
+    wallet.add_transactions([
+        (tx_hash_1, tx_1, TxFlags.Unset),
+        (tx_hash_2, tx_2, TxFlags.Unset),
+    ], external=True)
+
+    # The database callback completed first, but events must wait for
+    # account processing to finish.
+    assert len(account.processed) == 2
+    assert events == [
+        (tx_hash_1, tx_1, {42}, True),
+        (tx_hash_2, tx_2, {42}, True),
+    ]
+
+
+def test_add_transactions_collects_large_batch_events_once_in_order(tmp_storage):
+    wallet = Wallet(tmp_storage)
+
+    class MockTransactionCache:
+        def add_transactions(self, transactions, completion_callback=None):
+            self.transactions = transactions
+            self.completion_callback = completion_callback
+
+    class MockAccount:
+        def process_key_usage(self, tx_hash, tx, unused):
+            return True
+
+        def get_id(self):
+            return 42
+
+    cache = MockTransactionCache()
+    wallet._transaction_cache = cache
+    wallet._accounts = {42: MockAccount()}
+
+    transactions = [
+        (i.to_bytes(32, 'big'), object(), TxFlags.Unset)
+        for i in range(1, 101)
+    ]
+
+    events = []
+
+    def on_transaction_added(event, tx_hash, tx, account_ids, external):
+        events.append((tx_hash, tx, account_ids, external))
+
+    wallet.register_callback(on_transaction_added, ['transaction_added'])
+
+    wallet.add_transactions(transactions, external=True)
+
+    # All account processing is complete, but the database is still pending.
+    assert events == []
+
+    cache.completion_callback(None)
+
+    expected_events = [
+        (tx_hash, tx, {42}, True)
+        for tx_hash, tx, flags in transactions
+    ]
+    assert events == expected_events
+
+    # A repeated collection must not emit duplicate events.
+    cache.completion_callback(None)
+    assert events == expected_events
+
+
+@pytest.mark.parametrize("initial_history,new_history,expected_processed", [
+    # Same transaction membership, but updated height: metadata must update,
+    # while key-usage processing should be skipped.
+    (
+        [("11" * 32, 1)],
+        [("11" * 32, 2)],
+        [],
+    ),
+    # A newly discovered transaction requires reprocessing the full history.
+    (
+        [("11" * 32, 1)],
+        [("11" * 32, 1), ("22" * 32, 2)],
+        {"11" * 32, "22" * 32},
+    ),
+    # A removed transaction also requires reprocessing the remaining history.
+    (
+        [("11" * 32, 1), ("22" * 32, 2)],
+        [("11" * 32, 1)],
+        {"11" * 32},
+    ),
+])
+def test_set_key_history_only_processes_usage_when_membership_changes(
+        mocker, initial_history, new_history, expected_processed):
+    from electrumsv.wallet import SyncState
+
+    class MockTransactionCache:
+        def __init__(self):
+            self.updates = []
+
+        def get_flags(self, tx_hash):
+            return TxFlags.HasByteData
+
+        def get_transaction(self, tx_hash):
+            return object()
+
+        def update(self, updates, completion_callback=None):
+            self.updates.extend(updates)
+            if completion_callback:
+                completion_callback(None)
+            return len(updates)
+
+    class MockWallet:
+        def __init__(self):
+            self._transaction_cache = MockTransactionCache()
+            self.txs_changed_event = threading.Event()
+
+        def trigger_callback(self, *args):
+            pass
+
+        def update_keyinstance_script_types(self, updates):
+            pass
+
+    account = AbstractAccount.__new__(AbstractAccount)
+    account._id = 1
+    account._stopped = False
+    account._logger = logging.getLogger("TestSetKeyHistory")
+    account.lock = threading.RLock()
+    account._sync_state = SyncState()
+    account._wallet = MockWallet()
+    account._keyinstances = {
+        1: KeyInstanceRow(
+            1, 1, 1, DerivationType.BIP32,
+            json.dumps({"subpath": [0, 1]}),
+            ScriptType.P2PKH, KeyInstanceFlag.IS_ACTIVE, ""
+        )
+    }
+
+    account._sync_state.set_key_history(1, initial_history)
+
+    processed = []
+    account.get_relevant_txos = lambda key_id, tx, tx_id: None
+    account.process_key_usage = lambda tx_hash, tx, relevant: (
+        processed.append(tx_hash) or True
+    )
+
+    # Run post-processing synchronously so the test remains deterministic.
+    from types import SimpleNamespace
+    from electrumsv import wallet as wallet_module
+
+    mocker.patch.object(
+        wallet_module,
+        "app_state",
+        SimpleNamespace(app=SimpleNamespace(
+            run_in_thread=lambda callback: callback()
+        ))
+    )
+
+    asyncio.get_event_loop().run_until_complete(
+        account.set_key_history(
+            1, ScriptType.P2PKH, new_history,
+            {tx_id: 123 for tx_id, _height in new_history}
+        )
+    )
+
+    expected_ids = set(expected_processed)
+    actual_ids = {
+        tx_id for tx_id, _height in new_history
+        if bytes.fromhex(tx_id) in processed
+    }
+    assert actual_ids == expected_ids
+
+    # Metadata updates must still be submitted for every transaction.
+    assert len(account._wallet._transaction_cache.updates) == len(new_history)
+
+    for (tx_id, height), update in zip(
+            new_history, account._wallet._transaction_cache.updates):
+        metadata = update[1]
+        assert metadata.height == height
+        assert metadata.fee == 123

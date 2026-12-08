@@ -1,15 +1,9 @@
 # Transaction input inspection
 
-An account name appears on an input only when its outpoint belongs to that account.
-Missing amounts no longer sum to a misleading zero. The dialog reads missing previous
-transactions from the existing connection, checks the transaction hash and output index,
-and computes the fee once all input amounts are known. Requests are deduplicated with at
-most four concurrent reads. Results stay in the dialog; they do not change wallet ownership,
-UTXOs, signing data or database contents. Closing the dialog stops queued lookups. Offline,
-timeout and invalid-response cases retain unknown values and offer Retry. The previous
-transaction can be inspected from the input once fetched. Nonstandard script display is
-also updated for the project's bitcoinX 0.9+ API.
-
-
-Regression coverage uses synthetic transactions and a simulated server, not a funded wallet.
-Translations are submitted separately.
+ElectrumSVP 0.3.0 uses the account's existing previous-transaction retrieval
+and checks parent hashes and output indexes. This follow-up keeps retrieved
+parents and their display values in the dialog, separate from the transaction's
+signing and export data. Unknown amounts stay unknown until the required data
+is available. The dialog offers Retry for missing parents when online and
+cancels queued work on close. A running lookup may finish after the dialog
+closes. Nonstandard scripts use the bitcoinX 0.9+ decoder API.
