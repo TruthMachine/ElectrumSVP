@@ -51,38 +51,10 @@ SERVER_FAILURE_COOLDOWN = 30  # seconds
 _server_failure_until = {}
 _server_failure_lock = threading.Lock()
 
-# --- Paths & platform user dir ---
-def user_data_dir() -> str:
-    """Return platform-specific data directory for ElectrumSV (writable by user)."""
-    system = platform.system()
-    if system == "Darwin":
-        path = os.path.expanduser("~/.electrum-sv")
-    elif system == "Windows":
-        path = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "ElectrumSV")
-    else:  # Linux / other Unix
-        path = os.path.expanduser("~/.electrum-sv")
-
-    try:
-        os.makedirs(path, exist_ok=True)
-    except PermissionError:
-        # Very defensive: fallback to temp dir if user dir not writable
-        import tempfile
-        path = os.path.join(tempfile.gettempdir(), "electrumsv")
-        os.makedirs(path, exist_ok=True)
-    return path
-
-# Default cache dir under user data dir
-DATA_DIR = user_data_dir()
-CACHE_DIR = os.path.join(DATA_DIR, "cache")
-os.makedirs(CACHE_DIR, exist_ok=True)
-
-# Legacy possible header paths (kept from original)
-POSSIBLE_HEADER_PATHS = [
-    os.path.join(DATA_DIR, "headers"),                     # preferred, cross-platform
-    os.path.expanduser("~/.electrum-sv/headers"),
-    os.path.expanduser("~/.electrum-sv/headers-electrumsv"),
-    os.path.expanduser("~/.electrumsv/headers"),
-]
+# Populated by initialize_profile once the command line or GUI has selected a profile.
+DATA_DIR = CACHE_DIR = None
+POSSIBLE_HEADER_PATHS = []
+MERKLE_CACHE_PATH = ADDRESS_BEEF_CACHE_PATH = None
 
 def find_headers_file():
     """Find the headers file in the preferred location or legacy locations."""
@@ -94,10 +66,6 @@ def find_headers_file():
 def get_headers_path():
     """Dynamically find headers file each time (fixes stale path issue)."""
     return find_headers_file()
-
-# Cache paths under the platform-specific application data directory.
-MERKLE_CACHE_PATH = os.path.join(CACHE_DIR, "merkle_cache.json")
-ADDRESS_BEEF_CACHE_PATH = os.path.join(CACHE_DIR, "merkle_address_cache.json")
 
 # --- Utilities ---
 def extract_time_from_header(header_bytes: bytes) -> int:
@@ -314,7 +282,7 @@ def scripthash_from_address(address: str) -> str:
 
 
 def load_cache(path):
-    if os.path.exists(path):
+    if path is not None and os.path.exists(path):
         try:
             with open(path, "r") as f:
                 return json.load(f)
@@ -324,6 +292,8 @@ def load_cache(path):
 
 
 def save_cache(cache, path):
+    if path is None:
+        return
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
     with CACHE_LOCK:
@@ -358,8 +328,11 @@ def initialize_profile(config):
     ADDRESS_CACHE = load_cache(ADDRESS_BEEF_CACHE_PATH)
 
 
-CACHE = load_cache(MERKLE_CACHE_PATH)
-ADDRESS_CACHE = load_cache(ADDRESS_BEEF_CACHE_PATH)
+CACHE = {}
+ADDRESS_CACHE = {}
+_config = getattr(app_state, 'config', None)
+if _config is not None:
+    initialize_profile(_config)
 
 # Requests are sent to all ElectrumX servers in parallel.
 # Return immediately when the first valid response arrives.
