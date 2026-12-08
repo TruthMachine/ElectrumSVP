@@ -37,7 +37,7 @@ from PyQt5.QtGui import QBrush, QIcon, QColor, QFont
 from PyQt5.QtWidgets import QLabel, QMenu, QTreeWidgetItem, QVBoxLayout, QWidget
 
 from electrumsv.app_state import app_state
-from electrumsv.chain_support import CoinbaseStatus
+from electrumsv.bitcoin import COINBASE_MATURITY
 from electrumsv.constants import TxFlags
 from electrumsv.i18n import _
 from electrumsv.logs import logs
@@ -50,6 +50,8 @@ from .constants import ICON_NAME_INVOICE_PAYMENT
 from .table_widgets import TableTopButtonLayout
 from .util import MyTreeWidget, read_QIcon, MessageBox, SortableTreeWidgetItem
 
+from electrumsv import verification_utils
+from electrumsv.verification_utils import open_simple_verification_window
 
 
 
@@ -68,7 +70,6 @@ class TxStatus(enum.IntEnum):
     UNVERIFIED = 2
     UNMATURED = 3
     FINAL = 4
-    REWARD_UNVERIFIED = 5
 
 TX_ICONS = [
     "icons8-question-mark-96.png",      # Missing.
@@ -76,7 +77,6 @@ TX_ICONS = [
     "icons8-checkmark-grey-52.png",     # Unverified.
     "icons8-lock-96.png",               # Unmatured.
     "icons8-checkmark-green-52.png",    # Confirmed / verified.
-    "icons8-question-mark-96.png",     # Reward with no current verified block.
 ]
 
 TX_STATUS = {
@@ -85,7 +85,6 @@ TX_STATUS = {
     TxStatus.UNCONFIRMED: _('Unconfirmed'),
     TxStatus.UNMATURED: _('Unmatured'),
     TxStatus.UNVERIFIED: _('Unverified'),
-    TxStatus.REWARD_UNVERIFIED: _('Mining reward is not verified on the selected chain'),
 }
 
 # This was intended to see if increasing the cell height would cause the monospace fonts to be
@@ -129,6 +128,13 @@ class HistoryList(MyTreeWidget):
         self._account: AbstractAccount = None
         self._wallet = main_window._wallet
 
+        # History pagination. None means unlimited (used by address dialogs).
+        self._history_display_limit = None
+        self._history_page_size = None
+        self._history = []
+        self._history_loaded_count = 0
+        self._history_display_changed_callback = None
+
         self._main_window.account_change_signal.connect(self._on_account_change)
 
         self.update_tx_headers()
@@ -145,9 +151,15 @@ class HistoryList(MyTreeWidget):
      
     def _on_account_change(self, new_account_id: int, new_account: AbstractAccount) -> None:
         self.clear()
-        old_account_id = self._account_id
         self._account_id = new_account_id
         self._account = new_account
+        self._history = []
+        self._history_loaded_count = 0
+        if self._history_page_size is not None:
+            self._history_display_limit = self._history_page_size
+
+        if self._history_display_changed_callback:
+            self._history_display_changed_callback()
 
     def on_edited(self, item: QTreeWidgetItem, column: int, prior_text: str) -> None:
         '''Called only when the text actually changes'''
@@ -172,27 +184,25 @@ class HistoryList(MyTreeWidget):
     def on_update(self) -> None:
         self._on_update_history_list()
 
-    @profiler
-    def _on_update_history_list(self) -> None:
-        item = self.currentItem()
-        current_tx_hash = item.data(Columns.STATUS, self.TX_ROLE) if item else None
-        self.clear()
-        if self._account is None:
-            return
-        fx = app_state.fx
-        if fx:
-            fx.history_used_spot = False
-        local_height = self._wallet.get_local_height()
-        server_height = self._main_window.network.get_server_height() if self._main_window.network \
-            else 0
-        header_at_height = app_state.headers.header_at_height
-        chain = app_state.headers.longest_chain()
-        missing_header_heights = []
+
+    def _create_history_items(
+        self,
+        history_entries,
+        local_height,
+        server_height,
+        header_at_height,
+        chain,
+        fx,
+        missing_header_heights,
+        current_tx_hash=None,
+    ):
         items = []
-        for line, balance in self._account.get_history(self.get_domain()):
+
+        for line, balance in history_entries:
             tx_id = hash_to_hex_str(line.tx_hash)
             conf = 0 if line.height <= 0 else max(local_height - line.height + 1, 0)
             timestamp = False
+
             if line.height > 0:
                 try:
                     timestamp = header_at_height(chain, line.height).timestamp
@@ -202,12 +212,15 @@ class HistoryList(MyTreeWidget):
                     else:
                         logger.debug("Unable to backfill header at %d (> %d)",
                             line.height, server_height)
+
             status = get_tx_status(self._account, line.tx_hash, line.height, conf, timestamp)
             status_str = get_tx_desc(status, timestamp)
             v_str = app_state.format_amount(line.value_delta, True, whitespaces=True)
             balance_str = app_state.format_amount(balance, whitespaces=True)
             label = self._wallet.get_transaction_label(line.tx_hash)
+
             entry = [None, tx_id, status_str, label, v_str, balance_str]
+
             if fx and fx.show_history():
                 date = timestamp_to_datetime(time.time() if conf <= 0 else timestamp)
                 for amount in [line.value_delta, balance]:
@@ -215,36 +228,231 @@ class HistoryList(MyTreeWidget):
                     entry.append(text)
 
             item = SortableTreeWidgetItem(entry)
-            # If there is no text,
             item.setIcon(Columns.STATUS, get_tx_icon(status))
             item.setToolTip(Columns.STATUS, get_tx_tooltip(status, conf))
+
             if line.tx_flags & TxFlags.PaysInvoice:
                 item.setIcon(Columns.DESCRIPTION, self.invoiceIcon)
+
             for i in range(len(entry)):
                 if i > Columns.DESCRIPTION:
                     item.setTextAlignment(i, Qt.AlignRight | Qt.AlignVCenter)
                 else:
                     item.setTextAlignment(i, Qt.AlignLeft | Qt.AlignVCenter)
+
                 if i != Columns.DATE:
                     item.setFont(i, self.monospace_font)
+
             if line.value_delta and line.value_delta < 0:
                 item.setForeground(Columns.DESCRIPTION, self.withdrawalBrush)
                 item.setForeground(Columns.AMOUNT, self.withdrawalBrush)
+
             item.setData(Columns.STATUS, SortableTreeWidgetItem.DataRole, line.sort_key)
             item.setData(Columns.DATE, SortableTreeWidgetItem.DataRole, line.sort_key)
             item.setData(Columns.STATUS, self.ACCOUNT_ROLE, self._account_id)
             item.setData(Columns.STATUS, self.TX_ROLE, line.tx_hash)
 
-            # self.insertTopLevelItem(0, item)
             if current_tx_hash == line.tx_hash:
                 self.setCurrentItem(item)
 
             items.append(item)
 
+        return items
+
+
+
+
+
+    @profiler
+    def _on_update_history_list(self) -> None:
+        item = self.currentItem()
+        current_tx_hash = item.data(Columns.STATUS, self.TX_ROLE) if item else None
+
+        sorting_enabled = self.isSortingEnabled()
+        sort_column = self.header().sortIndicatorSection()
+        sort_order = self.header().sortIndicatorOrder()
+        self.setSortingEnabled(False)
+
+        self.clear()
+
+        if self._account is None:
+            if sorting_enabled:
+                self.setSortingEnabled(True)
+                already_sorted = (
+                    sort_column in (Columns.STATUS, Columns.DATE) and
+                    sort_order == Qt.DescendingOrder
+                )
+
+                if not already_sorted:
+                    self.sortByColumn(sort_column, sort_order)
+
+            if self._history_display_changed_callback:
+                self._history_display_changed_callback()
+            return
+
+        fx = app_state.fx
+        if fx:
+            fx.history_used_spot = False
+
+        local_height = self._wallet.get_local_height()
+        server_height = self._main_window.network.get_server_height() if self._main_window.network \
+            else 0
+        header_at_height = app_state.headers.header_at_height
+        chain = app_state.headers.longest_chain()
+
+        missing_header_heights = []
+
+        history = self._account.get_history(self.get_domain())
+        self._history = history
+
+        if self._history_display_limit is None:
+            display_count = len(self._history)
+        else:
+            display_count = min(self._history_display_limit, len(self._history))
+
+        history_entries = self._history[:display_count]
+        self._history_loaded_count = display_count
+
+        items = self._create_history_items(
+            history_entries,
+            local_height,
+            server_height,
+            header_at_height,
+            chain,
+            fx,
+            missing_header_heights,
+            current_tx_hash,
+        )
+
         self.addTopLevelItems(items)
+
+        if sorting_enabled:
+            self.setSortingEnabled(True)
+            self.sortByColumn(sort_column, sort_order)
 
         if len(missing_header_heights) and self._main_window.network:
             self._main_window.network.backfill_headers_at_heights(missing_header_heights)
+
+        if self._history_display_changed_callback:
+            self._history_display_changed_callback()
+
+    def set_history_display_limit(self, limit: int) -> None:
+        self._history_page_size = limit
+        self._history_display_limit = limit
+
+    def show_fewer(self) -> None:
+        """Reset the visible history to the first page using cached history."""
+
+        if self._history_display_limit is None or self._history_page_size is None:
+            return
+
+        target_count = min(self._history_page_size, len(self._history))
+
+        if self._history_loaded_count <= target_count:
+            return
+
+        sorting_enabled = self.isSortingEnabled()
+        sort_column = self.header().sortIndicatorSection()
+        sort_order = self.header().sortIndicatorOrder()
+        self.setSortingEnabled(False)
+        self.clear()
+
+        fx = app_state.fx
+        local_height = self._wallet.get_local_height()
+        server_height = (
+            self._main_window.network.get_server_height()
+            if self._main_window.network else 0
+        )
+        header_at_height = app_state.headers.header_at_height
+        chain = app_state.headers.longest_chain()
+        missing_header_heights = []
+
+        items = self._create_history_items(
+            self._history[:target_count],
+            local_height,
+            server_height,
+            header_at_height,
+            chain,
+            fx,
+            missing_header_heights,
+        )
+
+        self.addTopLevelItems(items)
+
+        if sorting_enabled:
+            self.setSortingEnabled(True)
+            self.sortByColumn(sort_column, sort_order)
+
+        self._history_loaded_count = target_count
+        self._history_display_limit = self._history_page_size
+
+        if self.current_filter:
+            self.filter(self.current_filter)
+
+        if missing_header_heights and self._main_window.network:
+            self._main_window.network.backfill_headers_at_heights(
+                missing_header_heights
+            )
+
+        if self._history_display_changed_callback:
+            self._history_display_changed_callback()
+
+    def show_more(self) -> None:
+        if self._history_display_limit is None:
+            return
+
+        total_count = len(self._history)
+        if self._history_loaded_count >= total_count:
+            return
+
+        next_limit = min(
+            self._history_display_limit + self._history_page_size,
+            total_count,
+        )
+        history_entries = self._history[self._history_loaded_count:next_limit]
+
+        sorting_enabled = self.isSortingEnabled()
+        sort_column = self.header().sortIndicatorSection()
+        sort_order = self.header().sortIndicatorOrder()
+        self.setSortingEnabled(False)
+
+        fx = app_state.fx
+        local_height = self._wallet.get_local_height()
+        server_height = (
+            self._main_window.network.get_server_height()
+            if self._main_window.network else 0
+        )
+        header_at_height = app_state.headers.header_at_height
+        chain = app_state.headers.longest_chain()
+        missing_header_heights = []
+
+        items = self._create_history_items(
+            history_entries,
+            local_height,
+            server_height,
+            header_at_height,
+            chain,
+            fx,
+            missing_header_heights,
+        )
+
+        self.addTopLevelItems(items)
+
+        if sorting_enabled:
+            self.setSortingEnabled(True)
+            self.sortByColumn(sort_column, sort_order)
+
+        self._history_loaded_count = next_limit
+        self._history_display_limit = next_limit
+
+        if self.current_filter:
+            self.filter(self.current_filter)
+
+        if missing_header_heights and self._main_window.network:
+            self._main_window.network.backfill_headers_at_heights(missing_header_heights)
+
+        if self._history_display_changed_callback:
+            self._history_display_changed_callback()
 
     def on_doubleclick(self, item: QTreeWidgetItem, column: int) -> None:
         if self.permit_edit(item, column):
@@ -345,7 +553,6 @@ class HistoryList(MyTreeWidget):
         # --- BEEF Proof (cache-aware, refresh only once on confirmation) ---
 
         def fetch_and_show_beef():
-            from electrumsv import verification_utils
             try:
                 beef_data = verification_utils.build_beef(
                     tx,
@@ -409,15 +616,8 @@ def get_tx_status(account: AbstractAccount, tx_hash: bytes, height: int, conf: i
         return TxStatus.MISSING
 
     metadata = account.get_transaction_metadata(tx_hash)
-    if metadata.position is None:
-        tx = account.get_transaction(tx_hash)
-        if tx is not None and tx.is_coinbase():
-            return TxStatus.REWARD_UNVERIFIED
     if metadata.position == 0:
-        state = account._wallet.get_coinbase_status(tx_hash)
-        if state == CoinbaseStatus.UNVERIFIED:
-            return TxStatus.REWARD_UNVERIFIED
-        if state == CoinbaseStatus.IMMATURE:
+        if height + COINBASE_MATURITY > account._wallet.get_local_height():
             return TxStatus.UNMATURED
     elif conf == 0:
         if height > 0:
@@ -427,7 +627,7 @@ def get_tx_status(account: AbstractAccount, tx_hash: bytes, height: int, conf: i
     return TxStatus.FINAL
 
 def get_tx_desc(status: TxStatus, timestamp: Union[bool, int]) -> str:
-    if status in [ TxStatus.UNCONFIRMED, TxStatus.MISSING, TxStatus.REWARD_UNVERIFIED ]:
+    if status in [ TxStatus.UNCONFIRMED, TxStatus.MISSING ]:
         return TX_STATUS[status]
     return format_time(timestamp, _("unknown")) if timestamp else _("unknown")
 
@@ -467,6 +667,18 @@ class HistoryView(QWidget):
         label.setVisible(False)
 
         self.list = HistoryList(parent, main_window)
+        self.list.set_history_display_limit(3000)
+
+        self._show_more_label = QLabel()
+        self._show_more_label.setTextFormat(Qt.RichText)
+        self._show_more_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self._show_more_label.setOpenExternalLinks(False)
+        self._show_more_label.linkActivated.connect(self._on_show_more)
+        self._show_more_label.setContentsMargins(5, 4, 5, 4)
+        self._show_more_label.setVisible(False)
+
+        self.list._history_display_changed_callback = self._update_show_more_label
+
         self._top_button_layout = TableTopButtonLayout()
         self._top_button_layout.refresh_signal.connect(self._main_window.refresh_wallet_display)
         self._top_button_layout.filter_signal.connect(self.filter_tx_list)
@@ -479,11 +691,45 @@ class HistoryView(QWidget):
         vbox.addWidget(label)
         vbox.addLayout(self._top_button_layout)
         vbox.addWidget(self.list, 1)
+        vbox.addWidget(self._show_more_label)
         self.setLayout(vbox)
 
         self._update_transactions_tab_summary()
 
         main_window.account_change_signal.connect(self._on_account_changed)
+
+    def _update_show_more_label(self) -> None:
+        loaded = self.list._history_loaded_count
+        total = len(self.list._history)
+        page_size = self.list._history_page_size
+
+        links = []
+
+        if loaded < total:
+            links.append(
+                "<a href='show-more' style='color: #1a73e8; "
+                "text-decoration: underline;'>Show more</a>"
+            )
+
+        if page_size is not None and loaded > page_size:
+            links.append(
+                "<a href='show-fewer' style='color: #1a73e8; "
+                "text-decoration: underline;'>Show fewer</a>"
+            )
+
+        text = f"Showing {loaded:,} of {total:,} transactions."
+
+        if links:
+            text += " | " + " | ".join(links)
+
+        self._show_more_label.setText(text)
+        self._show_more_label.setVisible(True)
+
+    def _on_show_more(self, link: str) -> None:
+        if link == "show-more":
+            self.list.show_more()
+        elif link == "show-fewer":
+            self.list.show_fewer()
 
     def _on_account_changed(self, new_account_id: int, new_account: AbstractAccount) -> None:
         self._account_id = new_account_id

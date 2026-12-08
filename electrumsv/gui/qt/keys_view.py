@@ -64,6 +64,11 @@ from .util import read_QIcon, get_source_index, ColorScheme
 
 from PyQt5.QtGui import QColor, QBrush
 
+from electrumsv.verification_utils import (
+    build_beef,
+    build_beef_for_address,
+    open_simple_verification_window,
+)
 from .theme import Theme, theme_from_config
 
 
@@ -222,9 +227,19 @@ class _ItemModel(QAbstractItemModel):
 
         return line
 
+    def add_lines(self, lines: List[KeyLine]) -> None:
+        if not lines:
+            return
+
+        first_row = len(self._data)
+        last_row = first_row + len(lines) - 1
+
+        self.beginInsertRows(QModelIndex(), first_row, last_row)
+        self._data.extend(lines)
+        self.endInsertRows()
+
     def add_line(self, line: KeyLine) -> None:
-        # The `_add_line` will signal it's line insertion.
-        insert_row = self._add_line(line)
+        self.add_lines([line])
 
         # If there are any other rows that need to be updated relating to the data in that
         # line, here is the place to do it.  Then signal what has changed.
@@ -509,20 +524,23 @@ class _SortFilterProxyModel(QSortFilterProxyModel):
             self._filter_match = None
         self.invalidateFilter()
 
+
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
-        value_left = self.sourceModel().data(left, Qt.DisplayRole)
-        value_right = self.sourceModel().data(right, Qt.DisplayRole)
+        source_model = self.sourceModel()
+        sort_role = self.sortRole()
 
-        # Handle None values
+        value_left = source_model.data(left, sort_role)
+        value_right = source_model.data(right, sort_role)
+
         if value_left is None and value_right is None:
-            return False  # treat equal
+            return False
         if value_left is None:
-            return True   # None sorts first
+            return True
         if value_right is None:
-            return False  # None sorts first
+            return False
 
-        # normal comparison
         return value_left < value_right
+
 
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
@@ -725,14 +743,27 @@ class KeyView(QTableView):
             super().keyPressEvent(event)
 
     def _on_update_check(self) -> None:
-        # No point in proceeding if no updates, or the wallet is synchronising still.
-        if not self._have_pending_updates() or (time.time() - self._last_not_synced) < 5.0:
+        # Monitor synchronization even when there are no pending table updates.
+        if self._main_window.network:
+            if not self._main_window._wallet.is_synchronized():
+                self._last_not_synced = time.time()
+                return
+
+            # Wait until synchronization has remained complete for 12 seconds.
+            if self._last_not_synced:
+                if (time.time() - self._last_not_synced) < 12.0:
+                    return
+
+                # Synchronization has remained complete for 12 seconds.
+                self._last_not_synced = 0
+
+                # Queue one complete table refresh.
+                with self._update_lock:
+                    self._pending_actions.add(ListActions.RESET)
+
+        # No pending updates? Nothing else to do.
+        if not self._have_pending_updates():
             return
-        # We do not update if there has been a recent sync.
-        if self._main_window.network and not self._main_window._wallet.is_synchronized():
-            self._last_not_synced = time.time()
-            return
-        self._last_not_synced = 0
 
         with self._update_lock:
             pending_actions = self._pending_actions
@@ -741,6 +772,7 @@ class KeyView(QTableView):
             self._pending_state = {}
 
         self._dispatch_updates(pending_actions, pending_state)
+
 
     def _have_pending_updates(self) -> bool:
         return bool(self._pending_actions) or bool(self._pending_state)
@@ -831,44 +863,107 @@ class KeyView(QTableView):
 
     def _add_keys(self, account: AbstractAccount, key_ids: List[int],
             state: Dict[int, EventFlags]) -> None:
-        self._logger.debug("_add_keys %r", key_ids)
-        if not len(key_ids):
+        if not key_ids:
             return
-        for line in account.keys.get_key_summaries(key_ids):
-            self._base_model.add_line(line)
+
+        lines = account.keys.get_key_summaries(key_ids)
+        self._base_model.add_lines(lines)
+
 
     def _update_keys(self, account: AbstractAccount, key_ids: List[int],
             state: Dict[int, EventFlags]) -> None:
         self._logger.debug("_update_keys %r", key_ids)
 
+        if not key_ids:
+            return
+
         covered_key_ids = set(key_ids)
         matched_key_ids = set()
-        new_line_map = { line.keyinstance_id: line
-            for line in account.keys.get_key_summaries(key_ids) }
+
+        new_line_map = {
+            line.keyinstance_id: line
+            for line in account.keys.get_key_summaries(key_ids)
+        }
+
+        changed_rows = []
+
         for row_index, line in enumerate(self._data):
             if line.keyinstance_id in covered_key_ids:
                 matched_key_ids.add(line.keyinstance_id)
+
                 if line.keyinstance_id not in new_line_map:
-                    self._logger.error("_update_keys premature for %d", line.keyinstance_id)
+                    self._logger.error(
+                        "_update_keys premature for %d", line.keyinstance_id
+                    )
                     continue
+
                 self._data[row_index] = new_line_map[line.keyinstance_id]
-                self._base_model.invalidate_row(row_index)
+                changed_rows.append(row_index)
+
+        # Notify Qt once for each contiguous range of changed rows.
+        if changed_rows:
+            first = previous = changed_rows[0]
+            last_column = self._base_model.columnCount(QModelIndex()) - 1
+
+            for row_index in changed_rows[1:]:
+                if row_index == previous + 1:
+                    previous = row_index
+                    continue
+
+                self._base_model.dataChanged.emit(
+                    self._base_model.index(first, 0, QModelIndex()),
+                    self._base_model.index(previous, last_column, QModelIndex())
+                )
+
+                first = previous = row_index
+
+            self._base_model.dataChanged.emit(
+                self._base_model.index(first, 0, QModelIndex()),
+                self._base_model.index(previous, last_column, QModelIndex())
+            )
 
         unmatched_key_ids = covered_key_ids - matched_key_ids
         if unmatched_key_ids:
             self._logger.debug("_update_keys missing entries %r", unmatched_key_ids)
 
     def _remove_keys(self, key_ids: List[int]) -> None:
-        self._logger.debug("_remove_keys %r", key_ids)
+        if not key_ids:
+            return
 
         covered_key_ids = set(key_ids)
         matched_key_ids = set()
-        # Make sure that we will be removing rows from the last to the first, to preserve offsets.
-        for data_index in range(len(self._data)-1, -1, -1):
-            line = self._data[data_index]
-            if line.keyinstance_id in covered_key_ids:
-                matched_key_ids.add(line.keyinstance_id)
-                self._base_model.remove_row(data_index)
+
+        indexes = [
+            i for i, line in enumerate(self._data)
+            if line.keyinstance_id in covered_key_ids
+        ]
+
+        if not indexes:
+            self._logger.debug("_remove_keys missing entries %r", covered_key_ids)
+            return
+
+        # Remove contiguous ranges from bottom to top.
+        ranges = []
+        start = previous = indexes[-1]
+
+        for index in reversed(indexes[:-1]):
+            if index == previous - 1:
+                start = index
+            else:
+                ranges.append((start, previous))
+                start = previous = index
+            previous = index
+
+        ranges.append((start, previous))
+
+        for first, last in ranges:
+            matched_key_ids.update(
+                line.keyinstance_id for line in self._data[first:last + 1]
+            )
+
+            self._base_model.beginRemoveRows(QModelIndex(), first, last)
+            del self._data[first:last + 1]
+            self._base_model.endRemoveRows()
 
         unmatched_key_ids = covered_key_ids - matched_key_ids
         if unmatched_key_ids:
@@ -1194,7 +1289,6 @@ class KeyView(QTableView):
                             address = keyinstance.address
 
                     if address:
-                        from electrumsv.verification_utils import open_simple_verification_window
                         menu.addAction(
                             _("Simple Verify (BREAD)"),
                             lambda addr=address: open_simple_verification_window(
