@@ -27,17 +27,17 @@
 from typing import Any, Optional
 
 from PyQt5.QtCore import Qt, QSortFilterProxyModel, QObject, QSize
-from PyQt5.QtGui import QPainter, QPixmap
+from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import (QVBoxLayout, QLabel,
     QLineEdit, QComboBox, QCompleter, QGridLayout, QWidget, QHBoxLayout, QSizePolicy,
-    QStyle, QStyleOption, QPushButton, QToolBar, QAction, QListWidget, QListWidgetItem)
+    QPushButton, QToolBar, QAction, QListWidget, QListWidgetItem)
 
 from electrumsv.contacts import (get_system_id, IDENTITY_SYSTEM_NAMES, IdentitySystem,
     ContactDataError, IdentityCheckResult, ContactEntry, ContactIdentity)
 from electrumsv.i18n import _
 
 from .util import (Buttons, CancelButton, OkButton, WindowModalDialog, icon_path,
-    read_QIcon)
+    paint_widget_background, read_QIcon)
 from .wallet_api import WalletAPI
 
 contactcard_stylesheet = """
@@ -272,12 +272,8 @@ class ContactCard(QWidget):
 
         self._update()
 
-    # QWidget styles do not render. Found this somewhere on the qt5 doc site.
     def paintEvent(self, event):
-        opt = QStyleOption()
-        opt.initFrom(self)
-        p = QPainter(self)
-        self.style().drawPrimitive(QStyle.PE_Widget, opt, p, self)
+        paint_widget_background(self)
 
     def _update(self):
         self._name_label.setText(self._contact.label)

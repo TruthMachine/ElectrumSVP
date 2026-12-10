@@ -30,9 +30,9 @@ from functools import partial
 from typing import Any, List
 
 from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
-from PyQt5.QtGui import QDesktopServices, QPainter, QPixmap
+from PyQt5.QtGui import QDesktopServices, QPixmap
 from PyQt5.QtWidgets import (QVBoxLayout, QLabel, QLayout, QWidget,
-    QHBoxLayout, QStyle, QStyleOption, QToolBar, QAction, QListWidget,
+    QHBoxLayout, QToolBar, QAction, QListWidget,
     QListWidgetItem)
 
 from electrumsv.constants import WalletEventFlag, WalletEventType
@@ -40,7 +40,7 @@ from electrumsv.i18n import _
 from electrumsv.util import format_time
 from electrumsv.wallet_database.tables import WalletEventRow
 
-from .util import ClickableLabel, icon_path, read_QIcon
+from .util import ClickableLabel, icon_path, paint_widget_background, read_QIcon
 from .wallet_api import WalletAPI
 
 
@@ -270,12 +270,8 @@ class Card(QWidget):
         self._layout.addLayout(action_layout)
         self.setLayout(self._layout)
 
-    # QWidget styles do not render. Found this somewhere on the qt5 doc site.
     def paintEvent(self, event):
-        opt = QStyleOption()
-        opt.initFrom(self)
-        p = QPainter(self)
-        self.style().drawPrimitive(QStyle.PE_Widget, opt, p, self)
+        paint_widget_background(self)
 
     def add_main_content(self, layout: QLayout) -> None:
         raise NotImplementedError

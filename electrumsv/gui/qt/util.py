@@ -12,11 +12,11 @@ from aiorpcx import RPCError
 
 from PyQt5.QtCore import (pyqtSignal, Qt, QCoreApplication, QDir, QLocale, QProcess,
     QModelIndex, QSize, QTimer)
-from PyQt5.QtGui import QFont, QCursor, QIcon, QKeyEvent, QColor, QPalette, QPixmap, QResizeEvent
+from PyQt5.QtGui import QFont, QCursor, QIcon, QKeyEvent, QColor, QPainter, QPalette, QPixmap, QResizeEvent
 from PyQt5.QtWidgets import (
     QAbstractButton, QButtonGroup, QDialog, QGridLayout, QGroupBox, QMessageBox, QHBoxLayout,
     QHeaderView, QLabel, QLayout, QLineEdit, QFileDialog, QFrame, QPlainTextEdit, QProgressBar,
-    QPushButton, QRadioButton, QSizePolicy, QStyle, QStyledItemDelegate, QTableWidget,
+    QPushButton, QRadioButton, QSizePolicy, QStyle, QStyleOption, QStyledItemDelegate, QTableWidget,
     QToolButton, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QWizard
 )
 from PyQt5.uic import loadUi
@@ -40,6 +40,13 @@ from .theme import form_style, Theme, theme_from_config
 logger = logs.get_logger("qt-util")
 
 dialogs = []
+
+
+def paint_widget_background(widget: QWidget) -> None:
+    option = QStyleOption()
+    option.initFrom(widget)
+    painter = QPainter(widget)
+    widget.style().drawPrimitive(QStyle.PE_Widget, option, painter, widget)
 
 
 class EnterButton(QPushButton):
