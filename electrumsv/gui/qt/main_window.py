@@ -1190,7 +1190,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
             if stable_signers:
                 release_date, current_date = get_update_check_dates(stable_result["date"])
                 if release_date > current_date:
-                    if time.time() - release_date.timestamp() < 24 * 60 * 60:
+                    if time.time() - release_date.timestamp() < (86400):
                         update_check_state = "update-present-immediate"
                     else:
                         update_check_state = "update-present-prolonged"

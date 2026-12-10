@@ -130,7 +130,7 @@ def test_lrucache_add_to_limit(max_count: int, max_size: int, test_tx_datacarrie
     entries = []
     cache = LRUCache(max_count=max_count, max_size=max_size)
     previous_added_node = cache._root
-    for i in range(1, 1+3):
+    for i in range(1, (4)):
         k = chr(i).encode()
         v = test_tx_datacarrier
         entries.append((k, v))
@@ -163,7 +163,7 @@ def test_lrucache_add_to_limit(max_count: int, max_size: int, test_tx_datacarrie
 def test_lrucache_add_past_limit(max_count: int, max_size: int, test_tx_datacarrier) -> None:
     entries = []
     cache = LRUCache(max_count=max_count, max_size=max_size)
-    for i in range(1, 1+4):
+    for i in range(1, (5)):
         k = chr(i).encode()
         v = test_tx_datacarrier
         entries.append((k, v))

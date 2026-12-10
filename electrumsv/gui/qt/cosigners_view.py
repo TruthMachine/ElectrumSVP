@@ -32,9 +32,8 @@ from typing import Optional
 from bitcoinx import bip32_key_from_string, BIP32PublicKey
 
 from PyQt5.QtCore import pyqtSignal, Qt
-from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import (QAbstractItemView, QAbstractScrollArea, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QSizePolicy, QStyle, QStyleOption, QWizard)
+    QListWidgetItem, QSizePolicy, QWizard)
 
 from electrumsv.constants import DerivationType, KeystoreTextType
 from electrumsv.i18n import _
@@ -42,7 +41,7 @@ from electrumsv.keystore import instantiate_keystore_from_text, KeyStore
 
 from .main_window import ElectrumWindow
 from .qrtextedit import ShowQRTextEdit
-from .util import FormSectionWidget, protected, read_QIcon
+from .util import FormSectionWidget, protected, paint_widget_background, read_QIcon
 from .wizard_common import WizardFlags
 
 
@@ -222,12 +221,8 @@ class CosignerCard(FormSectionWidget):
             self._signed_by_label.setText(_("Not yet specified") +".")
             self._signed_by_label.setStyleSheet("QLabel { color: red; }")
 
-    # QWidget styles do not render. Found this somewhere on the qt5 doc site.
     def paintEvent(self, event):
-        opt = QStyleOption()
-        opt.initFrom(self)
-        p = QPainter(self)
-        self.style().drawPrimitive(QStyle.PE_Widget, opt, p, self)
+        paint_widget_background(self)
 
 
 class CosignerList(QListWidget):

@@ -82,7 +82,7 @@ def generate_bip39_seed(num_words: int = 12) -> str:
     entropy = os.urandom(entropy_bytes)
 
     # Step 2: generate checksum
-    checksum_length = entropy_bytes * 8 // 32  # in bits
+    checksum_length = (entropy_bytes // 4)  # in bits
     checksum = bin(int.from_bytes(hashlib.sha256(entropy).digest(), 'big'))[2:].zfill(256)[:checksum_length]
 
     # Step 3: combine entropy + checksum

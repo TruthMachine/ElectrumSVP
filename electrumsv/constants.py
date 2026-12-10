@@ -45,26 +45,26 @@ class TxFlags(IntFlag):
     Unset = 0
 
     # TxData() packed into Transactions.MetaData:
-    HasFee = 1 << 4
-    HasHeight = 1 << 5
-    HasPosition = 1 << 6
-    HasByteData = 1 << 12
-    HasProofData = 1 << 13
+    HasFee = (16)
+    HasHeight = (32)
+    HasPosition = (64)
+    HasByteData = (4096)
+    HasProofData = (8192)
 
     # A transaction received over the p2p network which is unconfirmed and in the mempool.
-    StateCleared = 1 << 20
+    StateCleared = (1048576)
     # A transaction received over the p2p network which is confirmed and known to be in a block.
-    StateSettled = 1 << 21
+    StateSettled = (2097152)
     # A transaction received from another party which is unknown to the p2p network.
-    StateReceived = 1 << 22
+    StateReceived = (4194304)
     # A transaction you have not sent or given to anyone else, but are with-holding and are
     # considering the inputs it uses allocated. """
-    StateSigned = 1 << 23
+    StateSigned = (8388608)
     # A transaction you have given to someone else, and are considering the inputs it uses
     # allocated.
-    StateDispatched = 1 << 24
+    StateDispatched = (16777216)
 
-    PaysInvoice = 1 << 30
+    PaysInvoice = (1073741824)
 
     METADATA_FIELD_MASK = HasFee | HasHeight | HasPosition
     STATE_MASK = StateSettled | StateDispatched | StateReceived | StateCleared | StateSigned
@@ -154,13 +154,13 @@ class KeyInstanceFlag(IntFlag):
     NONE = 0
 
     # This key should be loaded and managed appropriately.
-    IS_ACTIVE = 1 << 0
+    IS_ACTIVE = (1)
 
     # The user explicitly set this key to be active. It is not intended that the management
     # mark it inactive without good reason.
-    USER_SET_ACTIVE = 1 << 8
-    IS_PAYMENT_REQUEST = 1 << 9
-    IS_INVOICE = 1 << 10
+    USER_SET_ACTIVE = (256)
+    IS_PAYMENT_REQUEST = (512)
+    IS_INVOICE = (1024)
 
     # The mask used to load the subset of keys that are actively cached by accounts.
     CACHE_MASK = IS_ACTIVE
@@ -173,26 +173,26 @@ class TransactionOutputFlag(IntFlag):
     NONE = 0
 
     # If the UTXO is in a local or otherwise unconfirmed transaction.
-    IS_ALLOCATED = 1 << 1
+    IS_ALLOCATED = (2)
     # If the UTXO is in a confirmed transaction.
-    IS_SPENT = 1 << 2
+    IS_SPENT = (4)
     # If the UTXO is marked as not to be used. It should not be allocated if unallocated, and
     # if allocated then ideally we might extend this to prevent further dispatch in any form.
-    IS_FROZEN = 1 << 3
-    IS_COINBASE = 1 << 4
+    IS_FROZEN = (8)
+    IS_COINBASE = (16)
 
-    USER_SET_FROZEN = 1 << 8
+    USER_SET_FROZEN = (256)
 
     FROZEN_MASK = IS_FROZEN | USER_SET_FROZEN
 
 
 class PaymentFlag(IntFlag):
     NONE =     0
-    UNPAID  =  1 << 0
-    EXPIRED =  1 << 1     # deprecated
-    UNKNOWN =  1 << 2     # sent but not propagated
-    PAID    =  1 << 3     # send and propagated
-    ARCHIVED = 1 << 4     # unused until we have ui support for filtering
+    UNPAID  =  (1)
+    EXPIRED =  (2)     # deprecated
+    UNKNOWN =  (4)     # sent but not propagated
+    PAID    =  (8)     # send and propagated
+    ARCHIVED = (16)     # unused until we have ui support for filtering
 
     STATE_MASK = UNPAID | EXPIRED | PAID | ARCHIVED
     UNPAID_MASK = ~(PAID | ARCHIVED)
@@ -246,9 +246,9 @@ class WalletEventFlag(IntFlag):
     NONE = 0
 
     # Toggle to indicate that the user has dismissed it.
-    UNREAD = 1 << 0
+    UNREAD = (1)
     # Set to indicate that it is an event the user sees in their notifications.
-    FEATURED = 1 << 1
+    FEATURED = (2)
 
 
 class WalletSettings:

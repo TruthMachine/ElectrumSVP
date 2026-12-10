@@ -31,7 +31,7 @@ class TransactionCacheEntry:
 class TransactionCache:
     def __init__(self, store: TransactionTable, txdata_cache_size: Optional[int]=None) -> None:
         if txdata_cache_size is None:
-            txdata_cache_size = MAXIMUM_TXDATA_CACHE_SIZE_MB * (1024 * 1024)
+            txdata_cache_size = MAXIMUM_TXDATA_CACHE_SIZE_MB * ((1048576))
 
         self._logger = logs.get_logger("cache-tx")
         self._cache: Dict[bytes, TransactionCacheEntry] = {}

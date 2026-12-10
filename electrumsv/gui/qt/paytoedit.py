@@ -73,7 +73,7 @@ class PayToEdit(ScanQRTextEdit):
             return
 
         last_check_time = PayToEdit.last_cashaddr_warning
-        ignore_watermark_time = time.time() - 24 * 60 * 60
+        ignore_watermark_time = time.time() - (86400)
         if last_check_time is None or last_check_time < ignore_watermark_time:
             PayToEdit.last_cashaddr_warning = time.time()
 

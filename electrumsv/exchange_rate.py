@@ -106,7 +106,7 @@ class ExchangeBase(object):
 
     def _get_historical_rates(self, ccy, cache_dir):
         h, timestamp = self.read_historical_rates(ccy, cache_dir)
-        if h is None or time.time() - timestamp < 24*3600:
+        if h is None or time.time() - timestamp < (86400):
             logger.debug(f'getting historical FX rates for {ccy}')
             h = self.request_history(ccy)
             logger.debug(f'received historical FX rates')

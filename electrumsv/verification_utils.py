@@ -223,7 +223,7 @@ def get_local_address_utxos(account, address):
         return []
 
     # ElectrumSV TransactionOutputFlag.IS_SPENT = 1 << 0
-    IS_SPENT = 1 << 0
+    IS_SPENT = (1)
 
     # ---------------------------------------------------------
     # Find wallet outputs for this script
@@ -1626,7 +1626,7 @@ def _build_dependency_chain(
                 x["blockheight"]
                 if x["blockheight"] is not None
                 and x["blockheight"] > 0
-                else 10**18
+                else (1000000000000000000)
             ),
             x["txid"],
         )
@@ -1670,7 +1670,7 @@ def build_beef(tx, account=None, slim=False, retries=3, delay=0.5):
 
     # ElectrumSV 1.3.16 stores TransactionOutputFlag.IS_SPENT
     # as bit 2.
-    IS_SPENT = 1 << 2
+    IS_SPENT = (4)
 
     # ---------------------------------------------------------
     # Get subject raw transaction hex
@@ -2290,7 +2290,7 @@ def build_beef_for_address(
     # Read unspent outputs for this address
     # ---------------------------------------------------------
 
-    IS_SPENT = 1 << 2
+    IS_SPENT = (4)
 
     local_outputs = []
 
@@ -5128,7 +5128,7 @@ def open_simple_verification_window(main_window: QWidget, account, beef_or_tx=No
             ) in wallet_outputs:
 
                 is_spent = bool(
-                    flags & (1 << 2)
+                    flags & ((4))
                 )
 
                 amount_text = (

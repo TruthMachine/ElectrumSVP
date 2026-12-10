@@ -346,7 +346,7 @@ class ExtendedHandlerUtils(HandlerUtils):
             """Given a list of utxos, return True if it has enough
             value to pay for the transaction"""
             INPUT_SIZE = 148
-            CHANGE_SAFE_MARGIN = 34 * 1000  # enough for 1000 change outputs
+            CHANGE_SAFE_MARGIN = (34000)  # enough for 1000 change outputs
             total_input = sum(utxo.value for utxo in selected_utxos)
             total_size = sum(INPUT_SIZE for utxo in selected_utxos) + base_size + CHANGE_SAFE_MARGIN
             return total_input >= spent_amount + fee_estimator(total_size)

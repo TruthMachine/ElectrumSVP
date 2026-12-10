@@ -6,12 +6,12 @@ from PyQt5.QtGui import QPainter, QPixmap, QPalette, QStandardItemModel, QStanda
 from PyQt5.QtWidgets import (QAction, QComboBox, QCompleter, QDialog, QDialogButtonBox,
     QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton,
     QSizePolicy, QStyledItemDelegate, QTabWidget, QVBoxLayout, QWidget,
-    QStyleOptionViewItem, QStyle, QStyleOption, QTableView, QAbstractItemView)
+    QStyleOptionViewItem, QStyle, QTableView, QAbstractItemView)
 
 from electrumsv.contacts import ContactEntry, ContactIdentity, IDENTITY_SYSTEM_NAMES
 from electrumsv.i18n import _
 
-from .util import FormSectionWidget, icon_path, read_QIcon
+from .util import FormSectionWidget, icon_path, paint_widget_background, read_QIcon
 from .wallet_api import WalletAPI
 
 # Payment UI:
@@ -256,12 +256,8 @@ class FundsSelectionWidget(QWidget):
         if fiat_balance is not None:
             fiat_balance.installEventFilter(self)
 
-    # QWidget styles do not render. Found this somewhere on the qt5 doc site.
     def paintEvent(self, event):
-        opt = QStyleOption()
-        opt.initFrom(self)
-        p = QPainter(self)
-        self.style().drawPrimitive(QStyle.PE_Widget, opt, p, self)
+        paint_widget_background(self)
 
     def eventFilter(self, obj, evt):
         # Clicking a balance field sets the amount currency and the amount.
@@ -340,10 +336,7 @@ class PayeeBadge(QWidget):
         pass
 
     def paintEvent(self, event):
-        opt = QStyleOption()
-        opt.initFrom(self)
-        p = QPainter(self)
-        self.style().drawPrimitive(QStyle.PE_Widget, opt, p, self)
+        paint_widget_background(self)
 
 
 class PayeeSearchModel(QAbstractItemModel):
@@ -479,10 +472,7 @@ class PayeeSearchWidget(QWidget):
         self.focus_widget = edit_field
 
     def paintEvent(self, event) -> None:
-        opt = QStyleOption()
-        opt.initFrom(self)
-        p = QPainter(self)
-        self.style().drawPrimitive(QStyle.PE_Widget, opt, p, self)
+        paint_widget_background(self)
 
     def _on_entry_selected(self, model_index: QModelIndex) -> None:
         source_index = get_source_index(model_index)

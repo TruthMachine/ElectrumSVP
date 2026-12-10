@@ -133,43 +133,31 @@ def create_frames(
 
     while True:
 
-        chunks = [
-            data[i:i + current_chunk_size]
-            for i in range(0, len(data), current_chunk_size)
-        ]
-
-        total_frames = len(chunks)
-
+        starts = range(0, len(data), current_chunk_size)
+        total_frames = len(starts)
         frames = []
-        oversized = False
 
-        for index, chunk in enumerate(chunks, start=1):
-
-            frame = "{}|{}|{}|{}|{}|{}".format(
-                PROTOCOL_PREFIX,
-                message_id,
-                index,
-                total_frames,
-                checksum,
-                chunk,
+        for index, start in enumerate(starts, start=1):
+            chunk = data[start:start + current_chunk_size]
+            header = "{}|{}|{}|{}|{}|".format(
+                PROTOCOL_PREFIX, message_id, index, total_frames, checksum,
             )
+            frame = header + chunk
+            if len(frame.encode("utf-8")) <= MAX_FRAME_BYTES:
+                frames.append(frame)
+                continue
 
-            frame_size = len(
-                frame.encode("utf-8")
-            )
-
-            if frame_size > MAX_FRAME_BYTES:
-                oversized = True
-                break
-
-            frames.append(frame)
-
-        if not oversized:
+            if index == 1:
+                # Smaller chunks can only increase the first header's digit count.
+                room = max(0, MAX_FRAME_BYTES - len(header.encode("utf-8")))
+                prefix = chunk.encode("utf-8")[:room]
+                current_chunk_size = len(prefix.decode("utf-8", errors="ignore"))
+            else:
+                # Later chunks can move when the split changes.
+                current_chunk_size -= 1
+            break
+        else:
             return frames
-
-        # Reduce the payload chunk size until the complete frame
-        # fits within the hard byte limit.
-        current_chunk_size -= 1
 
         if current_chunk_size <= 0:
             raise ValueError(
