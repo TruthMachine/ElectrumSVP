@@ -2469,14 +2469,14 @@ class Wallet(TriggeredCallbacks):
     def __init__(self, storage: WalletStorage) -> None:
         TriggeredCallbacks.__init__(self)
 
-        self._id = random.randint(0, (1<<32)-1)
+        self._id = random.randint(0, ((4294967296))-1)
 
         self._storage = storage
         self._logger = logs.get_logger(f"wallet[{self.name()}]")
         self._db_context = storage.get_db_context()
         assert self._db_context is not None
 
-        txdata_cache_size = self.get_cache_size_for_tx_bytedata() * (1024 * 1024)
+        txdata_cache_size = self.get_cache_size_for_tx_bytedata() * ((1048576))
 
         self._transaction_table = TransactionTable(self._db_context)
         self._transaction_cache = TransactionCache(self._transaction_table,
@@ -3543,7 +3543,7 @@ class Wallet(TriggeredCallbacks):
         assert MINIMUM_TXDATA_CACHE_SIZE_MB <= maximum_size <= MAXIMUM_TXDATA_CACHE_SIZE_MB, \
             f"invalid cache size {maximum_size}"
         self._storage.put('tx_bytedata_cache_size', maximum_size)
-        maximum_size_bytes = maximum_size * (1024 * 1024)
+        maximum_size_bytes = maximum_size * ((1048576))
         self._transaction_cache.set_maximum_cache_size_for_bytedata(maximum_size_bytes,
             force_resize)
 

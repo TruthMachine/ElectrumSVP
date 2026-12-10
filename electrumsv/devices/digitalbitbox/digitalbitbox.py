@@ -340,7 +340,7 @@ class DigitalBitbox_Client():
 
     def hid_send_frame(self, data):
         HWW_CID = 0xFF000000
-        HWW_CMD = 0x80 + 0x40 + 0x01
+        HWW_CMD = (193)
         data_len = len(data)
         seq = 0
         idx = 0

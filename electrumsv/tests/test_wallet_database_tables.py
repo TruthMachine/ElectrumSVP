@@ -941,7 +941,7 @@ def test_table_transactionoutputs_crud(db_context: DatabaseContext) -> None:
     TX_BYTES = os.urandom(10)
     TX_HASH = bitcoinx.double_sha256(TX_BYTES)
     TX_INDEX = 1
-    TXOUT_FLAGS = 1 << 15
+    TXOUT_FLAGS = (32768)
     KEYINSTANCE_ID_1 = 1
     KEYINSTANCE_ID_2 = 2
     ACCOUNT_ID = 10
@@ -1081,7 +1081,7 @@ def test_table_transactiondeltas_crud(db_context: DatabaseContext) -> None:
     TX_BYTES = os.urandom(10)
     TX_HASH = bitcoinx.double_sha256(TX_BYTES)
     TX_INDEX = 1
-    TXOUT_FLAGS = 1 << 15
+    TXOUT_FLAGS = (32768)
     KEYINSTANCE_ID = 1
     ACCOUNT_ID = 10
     ACCOUNT_ID_OTHER = 11
@@ -1238,7 +1238,7 @@ def test_table_transactiondeltas_crud(db_context: DatabaseContext) -> None:
     assert balance_row.total == 1319.0
     assert balance_row.match_count == 1
 
-    expected_total = 100 + 220 + 999
+    expected_total = (1319)
 
     ## Test `read_transaction_value`
     # Query all deltas for the given transaction.
@@ -1262,14 +1262,14 @@ def test_table_transactiondeltas_crud(db_context: DatabaseContext) -> None:
     db_lines = table.read()
     assert 3 == len(db_lines)
     db_line2 = [ db_line for db_line in db_lines if db_line[0:2] == line2[0:2] ][0]
-    assert db_line2[2] == 20 + 200
+    assert db_line2[2] == (220)
     db_line3 = [ db_line for db_line in db_lines if db_line[0:2] == line3[0:2] ][0]
     assert db_line3[2] == line3[2]
 
     # .read_paid_requests()
-    pr_line1 = PaymentRequestRow(1, KEYINSTANCE_ID, PaymentFlag.UNPAID, 100, 60*60, None,
+    pr_line1 = PaymentRequestRow(1, KEYINSTANCE_ID, PaymentFlag.UNPAID, 100, (3600), None,
         table._get_current_timestamp())
-    pr_line2 = PaymentRequestRow(2, KEYINSTANCE_ID+2, PaymentFlag.UNPAID, None, 60*60, None,
+    pr_line2 = PaymentRequestRow(2, KEYINSTANCE_ID+2, PaymentFlag.UNPAID, None, (3600), None,
         table._get_current_timestamp())
 
     with PaymentRequestTable(db_context) as pr_table:
@@ -1336,7 +1336,7 @@ def test_table_paymentrequests_crud(db_context: DatabaseContext) -> None:
     TX_BYTES = os.urandom(10)
     TX_HASH = bitcoinx.double_sha256(TX_BYTES)
     TX_INDEX = 1
-    TXOUT_FLAGS = 1 << 15
+    TXOUT_FLAGS = (32768)
     KEYINSTANCE_ID = 1
     ACCOUNT_ID = 10
     MASTERKEY_ID = 20
@@ -1348,7 +1348,7 @@ def test_table_paymentrequests_crud(db_context: DatabaseContext) -> None:
     LINE_COUNT = 3
     line1 = PaymentRequestRow(1, KEYINSTANCE_ID, PaymentFlag.PAID, None, None, "desc",
         table._get_current_timestamp())
-    line2 = PaymentRequestRow(2, KEYINSTANCE_ID+1, PaymentFlag.UNPAID, 100, 60*60, None,
+    line2 = PaymentRequestRow(2, KEYINSTANCE_ID+1, PaymentFlag.UNPAID, 100, (3600), None,
         table._get_current_timestamp())
 
     # No effect: The transactionoutput foreign key constraint will fail as the key instance
@@ -1676,7 +1676,7 @@ def test_table_invoice_crud(db_context: DatabaseContext) -> None:
     TX_BYTES_1 = os.urandom(10)
     TX_HASH_1 = bitcoinx.double_sha256(TX_BYTES_1)
     TX_INDEX = 1
-    TXOUT_FLAGS = 1 << 15
+    TXOUT_FLAGS = (32768)
     KEYINSTANCE_ID = 1
     ACCOUNT_ID_1 = 10
     ACCOUNT_ID_2 = 20

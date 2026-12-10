@@ -315,7 +315,7 @@ class Ledger_KeyStore(Hardware_KeyStore):
         if sLength == 33:
             s = s[1:]
         # And convert it
-        return bytes([27 + 4 + (signature[0] & 0x01)]) + r + s
+        return bytes([(31) + (signature[0] & 0x01)]) + r + s
 
     @set_and_unset_signing
     def sign_transaction(self, tx: Transaction, password: str,

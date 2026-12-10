@@ -128,7 +128,7 @@ class Output:
 class PaymentRequest:
     HANDCASH_NETWORK = "bitcoin"
     BIP270_NETWORK = "bitcoin-sv"
-    MAXIMUM_JSON_LENGTH = 10 * 1000 * 1000
+    MAXIMUM_JSON_LENGTH = (10000000)
 
     error: Optional[str] = None
 
@@ -334,7 +334,7 @@ class PaymentRequest:
 
 
 class Payment:
-    MAXIMUM_JSON_LENGTH = 10 * 1000 * 1000
+    MAXIMUM_JSON_LENGTH = (10000000)
 
     def __init__(self, merchant_data: Any, transaction_hex: str, memo: Optional[str]=None) -> None:
         self.merchant_data = merchant_data
@@ -385,7 +385,7 @@ class Payment:
 
 
 class PaymentACK:
-    MAXIMUM_JSON_LENGTH = 11 * 1000 * 1000
+    MAXIMUM_JSON_LENGTH = (11000000)
 
     def __init__(self, payment: Payment, memo: Optional[str] = None) -> None:
         self.payment = payment

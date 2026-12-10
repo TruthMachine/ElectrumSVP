@@ -134,13 +134,13 @@ def electrumsv_to_bip44_path(e_path: str, account: AbstractAccount) -> str:
 
 
 class EventFlags(IntFlag):
-    UNSET = 0 << 0
-    KEY_ADDED = 1 << 0
-    KEY_UPDATED = 1 << 1
-    KEY_REMOVED = 1 << 2
+    UNSET = (0)
+    KEY_ADDED = (1)
+    KEY_UPDATED = (2)
+    KEY_REMOVED = (4)
 
-    LABEL_UPDATE = 1 << 13
-    FREEZE_UPDATE = 1 << 14
+    LABEL_UPDATE = (8192)
+    FREEZE_UPDATE = (16384)
 
 
 class ListActions(enum.IntEnum):
@@ -152,8 +152,8 @@ class ListActions(enum.IntEnum):
 class KeyFlags(IntFlag):
     UNSET = 0
     # State related.
-    FROZEN = 1 << 16
-    INACTIVE = 1 << 17
+    FROZEN = (65536)
+    INACTIVE = (131072)
 
 
 KeyLine = TransactionDeltaKeySummaryRow

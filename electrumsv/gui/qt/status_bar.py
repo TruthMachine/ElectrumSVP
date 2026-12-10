@@ -52,7 +52,7 @@ class NotificationIndicator(XToolButton):
         self._notification_indexable_icons = [
             self._notification_default_icon,
         ]
-        for i in range(1, 5+1):
+        for i in range(1, (6)):
             self._notification_indexable_icons.append(
                 read_QIcon(f"icons8-topic-32-windows-{i}.png"))
 

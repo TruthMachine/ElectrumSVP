@@ -73,7 +73,7 @@ class UpdateCheckDialog(WindowModalDialog):
         def _on_timer_event():
             nonlocal counter
             counter += 1
-            progress_fraction = counter / (10 * 10)
+            progress_fraction = counter / ((100))
             self._set_progress(progress_fraction)
 
         # This will receive a rejected result when the user presses escape to close the window.

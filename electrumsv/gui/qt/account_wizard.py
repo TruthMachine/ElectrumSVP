@@ -116,8 +116,8 @@ class AccountPage(enum.IntEnum):
 
 class KeyFlags(enum.IntEnum):
     NONE = 0
-    CAN_BE_MULTISIG_READ_ONLY = 1 << 0
-    CAN_BE_MULTISIG_WRITABLE = (1 << 1) | CAN_BE_MULTISIG_READ_ONLY
+    CAN_BE_MULTISIG_READ_ONLY = (1)
+    CAN_BE_MULTISIG_WRITABLE = ((2)) | CAN_BE_MULTISIG_READ_ONLY
 
 TextKeystoreTypeFlags = {
     KeystoreTextType.ADDRESSES: KeyFlags.NONE,
@@ -1661,8 +1661,8 @@ class CosignWidget(QWidget):
         qp.setBrush(Qt.gray)
         x = int((self.width() - self.size) / 2)
         for i in range(self.n):
-            alpha = int(16 * 360 * i/self.n)
-            alpha2 = int(16 * 360 * 1/self.n)
+            alpha = int((5760) * i/self.n)
+            alpha2 = int((5760)/self.n)
             qp.setBrush(self._green if i<self.m else Qt.gray)
             qp.drawPie(x, 0, self.size, self.size, alpha, alpha2)
         qp.end()

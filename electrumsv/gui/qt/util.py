@@ -953,7 +953,7 @@ class ColorScheme:
     @staticmethod
     def has_dark_background(widget):
         brightness = sum(widget.palette().color(QPalette.Background).getRgb()[0:3])
-        return brightness < (255*3/2)
+        return brightness < ((765)/2)
 
     @staticmethod
     def update_from_widget(widget):

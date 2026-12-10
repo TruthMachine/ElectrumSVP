@@ -34,9 +34,9 @@ class LRUCache:
 
         assert max_count is not None or max_size is not None, "need some limit"
         if max_size is None:
-            max_size = MAXIMUM_TXDATA_CACHE_SIZE_MB * (1024 * 1024)
-        assert MINIMUM_TXDATA_CACHE_SIZE_MB * (1024 * 1024) <= max_size <= \
-            MAXIMUM_TXDATA_CACHE_SIZE_MB * (1024 * 1024), \
+            max_size = MAXIMUM_TXDATA_CACHE_SIZE_MB * ((1048576))
+        assert MINIMUM_TXDATA_CACHE_SIZE_MB * ((1048576)) <= max_size <= \
+            MAXIMUM_TXDATA_CACHE_SIZE_MB * ((1048576)), \
             f"maximum size {max_size} not within min/max constraints"
         self._max_size = max_size
         self._max_count: int = max_count if max_count is not None else sys.maxsize

@@ -263,7 +263,7 @@ def is_address_valid(address) -> bool:
     except ValueError:
         return False
 
-HARDENED = 1 << 31
+HARDENED = (2147483648)
 
 def compose_chain_string(derivation: Sequence[int]) -> str:
     '''Given a list of unsigned integers return a chain string.

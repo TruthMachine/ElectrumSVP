@@ -46,12 +46,12 @@ FIAT_VALUE_COLUMN = 5
 
 
 class EventFlags(IntFlag):
-    UNSET = 0 << 0
-    TX_ADDED = 1 << 0
-    TX_UPDATED = 1 << 1
-    TX_REMOVED = 1 << 2
+    UNSET = (0)
+    TX_ADDED = (1)
+    TX_UPDATED = (2)
+    TX_REMOVED = (4)
 
-    LABEL_UPDATE = 1 << 13
+    LABEL_UPDATE = (8192)
 
 
 class ListActions(enum.IntEnum):
@@ -62,7 +62,7 @@ class ListActions(enum.IntEnum):
 
 class TxEntryFlags(IntFlag):
     # State related.
-    NO_IDEA = 1 << 16
+    NO_IDEA = (65536)
 
 
 LI_HASH = 0
