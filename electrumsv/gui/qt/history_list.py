@@ -615,14 +615,16 @@ def get_tx_status(account: AbstractAccount, tx_hash: bytes, height: int, conf: i
     if not account.have_transaction_data(tx_hash):
         return TxStatus.MISSING
 
+    flags = account._wallet.get_transaction_cache().get_flags(tx_hash)
+    if flags is None or not flags & TxFlags.StateSettled:
+        if height > 0:
+            return TxStatus.UNVERIFIED
+        return TxStatus.UNCONFIRMED
+
     metadata = account.get_transaction_metadata(tx_hash)
     if metadata.position == 0:
         if height + COINBASE_MATURITY > account._wallet.get_local_height():
             return TxStatus.UNMATURED
-    elif conf == 0:
-        if height > 0:
-            return TxStatus.UNVERIFIED
-        return TxStatus.UNCONFIRMED
 
     return TxStatus.FINAL
 
