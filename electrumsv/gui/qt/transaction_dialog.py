@@ -135,6 +135,7 @@ class InvalidAction(Exception):
 class TxDialog(QDialog, MessageBoxMixin):
     copy_data_ready_signal = pyqtSignal(object, object)
     save_data_ready_signal = pyqtSignal(object, object)
+    qr_data_ready_signal = pyqtSignal(object, object)
     dummy_signal = pyqtSignal(object, object)
 
     def __init__(self, account: Optional[AbstractAccount], tx: Transaction,
@@ -149,6 +150,7 @@ class TxDialog(QDialog, MessageBoxMixin):
 
         self.copy_data_ready_signal.connect(self._copy_transaction_ready)
         self.save_data_ready_signal.connect(self._save_transaction_ready)
+        self.qr_data_ready_signal.connect(self._qr_transaction_ready)
 
         # Take a copy; it might get updated in the main window by the FX thread.  If this
         # happens during or after a long sign operation the signatures are lost.
@@ -225,7 +227,16 @@ class TxDialog(QDialog, MessageBoxMixin):
 
         self.qr_button = b = QPushButton()
         b.setIcon(read_QIcon("qrcode.png"))
-        b.clicked.connect(self._show_qr)
+
+        self._qr_menu = QMenu()
+        self._qr_menu.addAction(_("Transaction"), self._show_qr)
+
+        if self._account:
+            self._qr_menu.addAction(
+                _("Transaction with prev outputs (JSON)"),
+                self._show_qr_with_prev_outputs)
+
+        b.setMenu(self._qr_menu)
 
         self._copy_menu = QMenu()
         self._copy_button = QPushButton(_("Copy"))
@@ -396,6 +407,33 @@ class TxDialog(QDialog, MessageBoxMixin):
             self._main_window.show_qrcode(text, 'Transaction', parent=self)
         except Exception as e:
             self.show_message(str(e))
+
+
+    def _show_qr_with_prev_outputs(self) -> None:
+        self._obtain_transaction_data(
+            TxSerialisationFormat.JSON_WITH_PROOFS,
+            self.qr_data_ready_signal,
+            self.dummy_signal,
+            _("QR code data ready")
+        )
+
+    def _qr_transaction_ready(self, format: TxSerialisationFormat,
+            tx_data: Optional[Dict[str, Any]]=None) -> None:
+        if tx_data is None:
+            logger.debug("_qr_transaction_ready aborted")
+            return
+
+        try:
+            tx_text = tx_data if type(tx_data) is str else json.dumps(tx_data)
+            compressed_data = gzip.compress(tx_text.encode())
+            qr_text = base_encode(compressed_data, base=43)
+
+            self._main_window.show_qrcode(
+                qr_text, 'Transaction', parent=self)
+        except Exception as e:
+            self.show_message(str(e))
+
+
 
     def sign(self) -> None:
         def sign_done(success: bool) -> None:
