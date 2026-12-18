@@ -1,3 +1,4 @@
+
 import os
 from typing import Optional
 import unittest
@@ -49,7 +50,7 @@ class HistoryListTests(unittest.TestCase):
 
         account = self._make_account(position=1, flags=TxFlags.Unset)
         local_height = 1000
-        timestamp = 1  # Ignored
+        timestamp = 1
         tx_hash = os.urandom(32)
 
         # Legacy unconfirmed parent.
@@ -88,7 +89,7 @@ class HistoryListTests(unittest.TestCase):
 
         account = self._make_account(position=0, flags=TxFlags.StateSettled)
         local_height = 1000
-        timestamp = confs = 1  # Ignored
+        timestamp = confs = 1
         tx_hash = os.urandom(32)
 
         height = (local_height - COINBASE_MATURITY) + 1
@@ -111,15 +112,29 @@ class HistoryListTests(unittest.TestCase):
         status = get_tx_status(account, tx_hash, height, confs, 1)
         self.assertEqual(TxStatus.UNVERIFIED, status)
 
+    def test_get_tx_icon_mapping(self) -> None:
+        from electrumsv.gui.qt.history_list import TxStatus, TX_ICONS
+
+        expected_icons = {
+            TxStatus.MISSING: "icons8-question-mark-96.png",
+            TxStatus.UNCONFIRMED: "icons8-checkmark-grey-52.png",
+            TxStatus.UNVERIFIED: "icons8-checkmark-grey-52.png",
+            TxStatus.UNMATURED: "icons8-lock-96.png",
+            TxStatus.FINAL: "icons8-checkmark-green-52.png",
+        }
+
+        for status, expected_icon in expected_icons.items():
+            with self.subTest(status=status):
+                self.assertEqual(expected_icon, TX_ICONS[status])
+
     def test_get_tx_desc(self) -> None:
         from electrumsv.gui.qt.history_list import TxStatus, TX_STATUS, get_tx_desc
 
-        # Values with a text description should return that text description.
         for status_kind in [TxStatus.UNCONFIRMED, TxStatus.MISSING]:
             self.assertEqual(TX_STATUS[status_kind], get_tx_desc(status_kind, 1))
 
-        # Otherwise the timestamp should be used.
         time_string = format_time(1, "...")
         self.assertNotEqual("...", time_string)
         self.assertEqual(time_string, get_tx_desc(TxStatus.FINAL, 1))
         self.assertEqual(_("unknown"), get_tx_desc(TxStatus.FINAL, False))
+
