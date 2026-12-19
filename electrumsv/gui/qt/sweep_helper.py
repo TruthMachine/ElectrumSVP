@@ -42,16 +42,15 @@ ELECTRUMX_SERVERS = [
     ##('bsv.aftrek.org', 50002),
     ('sv3.satoshi.io', 50002),
     ##('alpha-esv.api.sv', 50002),
-    ('electrum.api.sv', 50002),
-    ('sv.satoshi.io', 50001),
+    #('electrum.api.sv', 50002),
+    #('sv.satoshi.io', 50001),
     ##('bsv.aftrek.org', 50001),
-    ('sv2.satoshi.io', 50001),
-    ('neptune.api.sv', 50001),
+    #('sv2.satoshi.io', 50001),
+    #('neptune.api.sv', 50001),
     ##('electrum.api.sv', 50001),
     ##('alpha-esv.api.sv', 50001),
 ]
 
-PEM_DIR = os.path.join(os.path.dirname(__file__), 'pemcerts')
 SOCKS5_PROXY_HOST = '127.0.0.1'
 SOCKS5_PROXY_PORT = 9050
 
@@ -121,22 +120,17 @@ def create_socket_with_optional_socks(proxy_host=None, proxy_port=None):
 
 
 def create_ssl_context(host: str) -> ssl.SSLContext:
+    # Verify the certificate chain and hostname.
     import certifi
+
     ctx = ssl.create_default_context()
+
     try:
         cafile = certifi.where()
         if cafile and os.path.exists(cafile):
             ctx.load_verify_locations(cafile=cafile)
     except Exception:
         logger.debug("Could not load certifi cafile")
-
-    pem_path = os.path.join(PEM_DIR, f"{host}.pem")
-    if os.path.exists(pem_path):
-        try:
-            ctx.load_verify_locations(cafile=pem_path)
-            ctx.check_hostname = False
-        except Exception as e:
-            logger.warning("Failed to load host PEM %s: %s", pem_path, e)
 
     return ctx
 
