@@ -97,7 +97,7 @@ class PersistentHeaders:
         """
         # Local import avoids introducing a possible import cycle
         # during wallet startup.
-        from .verification_utils import electrum_request
+        from . import verification_utils
 
         file_size = os.path.getsize(self.file_path)
 
@@ -123,13 +123,11 @@ class PersistentHeaders:
         )
 
         # --------------------------------------------------------------
-        # Network request
-        #
-        # Only failures communicating with ElectrumX belong in
-        # HeaderNetworkCheckFailed.
+        # Collect responses from configured ElectrumX servers.
+        # A single server must not be able to trigger local recovery.
         # --------------------------------------------------------------
         try:
-            response = electrum_request(
+            responses = verification_utils.electrum_request_all(
                 "blockchain.block.header",
                 [tip_height],
             )
@@ -138,54 +136,77 @@ class PersistentHeaders:
                 f"Could not request header {tip_height} from ElectrumX: {e}"
             ) from e
 
-        # --------------------------------------------------------------
-        # Validate ElectrumX response
-        # --------------------------------------------------------------
-        server_header_hex = response.get("result") if isinstance(response, dict) else None
+        # Count only valid, correctly-sized header responses.
+        response_counts = {}
+        response_hosts = {}
 
-        if not isinstance(server_header_hex, str) or not server_header_hex:
-            raise HeaderNetworkCheckFailed(
-                f"ElectrumX returned no hexadecimal header for height {tip_height}"
+        for host, response in responses:
+            server_header_hex = (
+                response.get("result")
+                if isinstance(response, dict)
+                else None
             )
 
-        try:
-            server_header = bytes.fromhex(server_header_hex)
-        except ValueError as e:
-            raise HeaderNetworkCheckFailed(
-                f"ElectrumX returned invalid hexadecimal data for "
-                f"height {tip_height}"
-            ) from e
+            if not isinstance(server_header_hex, str) or not server_header_hex:
+                continue
 
-        if len(server_header) != 80:
+            try:
+                server_header = bytes.fromhex(server_header_hex)
+            except ValueError:
+                continue
+
+            if len(server_header) != 80:
+                continue
+
+            server_hash = header_hash(server_header)
+            response_counts[server_hash] = (
+                response_counts.get(server_hash, 0) + 1
+            )
+            response_hosts.setdefault(server_hash, []).append(host)
+
+        # Require at least two servers to agree.
+        quorum_hashes = [
+            server_hash
+            for server_hash, count in response_counts.items()
+            if count >= 2
+        ]
+
+        if len(quorum_hashes) != 1:
             raise HeaderNetworkCheckFailed(
-                f"ElectrumX returned an invalid header length for "
-                f"height {tip_height}: {len(server_header)} bytes"
+                f"Could not establish a clear header consensus at "
+                f"height {tip_height}. "
+                f"Valid responses: {sum(response_counts.values())}; "
+                f"response groups: "
+                f"{ {h.hex(): count for h, count in response_counts.items()} }"
             )
 
-        server_hash = header_hash(server_header)
+        server_hash = quorum_hashes[0]
+        agreeing_hosts = response_hosts[server_hash]
+
+        logger.info(
+            "Header check at height %d: %d servers agree on %s",
+            tip_height,
+            len(agreeing_hosts),
+            server_hash.hex(),
+        )
 
         # --------------------------------------------------------------
-        # Compare the two headers
-        #
-        # This is NOT a network failure.
-        #
-        # ElectrumX successfully answered us and told us that the
-        # local chain is different.
+        # Compare the agreed header against the local header.
         # --------------------------------------------------------------
         if local_hash != server_hash:
             raise HeaderChainMismatch(
                 f"Local header chain diverges from network at "
                 f"height {tip_height}. "
                 f"Local: {local_hash.hex()} "
-                f"Network: {server_hash.hex()}"
+                f"Network: {server_hash.hex()} "
+                f"Agreed servers: {', '.join(agreeing_hosts)}"
             )
 
         logger.info(
-            "Local header tip %d matches ElectrumX: %s",
+            "Local header tip %d matches ElectrumX consensus: %s",
             tip_height,
             local_hash.hex(),
         )
-
 
 
     def _load_or_restore_headers(self, network):
@@ -245,6 +266,9 @@ class PersistentHeaders:
                 str(e),
             )
             self._restore_from_preloaded(network)
+
+        except HeaderChainMismatch:
+            raise
 
         except Exception as e:
             logger.exception(

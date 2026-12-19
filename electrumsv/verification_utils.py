@@ -328,7 +328,7 @@ def electrum_request(method, params, servers=None):
                     timeout=TIMEOUT,
                 )
 
-            context = ssl._create_unverified_context()
+            context = ssl.create_default_context()
 
             ssock = context.wrap_socket(
                 sock,
@@ -444,6 +444,55 @@ def electrum_request(method, params, servers=None):
             cancel_futures=True,
         )
         raise
+
+
+def electrum_request_all(method, params, servers=None):
+    """
+    Request the same method from every configured server.
+
+    Unlike electrum_request(), this collects responses instead of
+    returning the first successful response.
+
+    Returns a list of (host, response) pairs. Failed requests are
+    omitted; callers must decide whether enough responses were
+    received to trust the result.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    if servers is None:
+        servers = SERVERS
+
+    if not servers:
+        return []
+
+    def request_one(item):
+        host, info = item
+        try:
+            response = electrum_request(method, params, {host: info})
+            return host, response
+        except Exception as e:
+            print(
+                f"[ELECTRUMX] Failed to collect response from "
+                f"{host}: {e}"
+            )
+            return host, None
+
+    results = []
+
+    with ThreadPoolExecutor(max_workers=len(servers)) as executor:
+        futures = [
+            executor.submit(request_one, item)
+            for item in servers.items()
+        ]
+
+        for future in as_completed(futures):
+            host, response = future.result()
+            if response is not None:
+                results.append((host, response))
+
+    return results
+
+
 
 # --- crypto/merkle helpers (from original) ---
 def double_sha256(b: bytes) -> bytes:
