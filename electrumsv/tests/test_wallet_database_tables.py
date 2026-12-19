@@ -14,18 +14,17 @@ import tempfile
 from typing import List
 
 from electrumsv.constants import (TxFlags, ScriptType, DerivationType, TransactionOutputFlag,
-    PaymentFlag, KeyInstanceFlag, WalletEventFlag, WalletEventType)
+    PaymentFlag, KeyInstanceFlag, WalletEventFlag, WalletEventType, DATABASE_EXT)
 from electrumsv.logs import logs
 from electrumsv.types import TxoKeyType
 from electrumsv.wallet_database import (migration, KeyInstanceTable, MasterKeyTable,
     PaymentRequestTable, TransactionTable, DatabaseContext, TransactionDeltaTable,
     TransactionOutputTable, SynchronousWriter, TxData, TxProof, AccountTable)
-from electrumsv.wallet_database.sqlite_support import LeakedSQLiteConnectionError
+from electrumsv.wallet_database.sqlite_support import JournalModes, LeakedSQLiteConnectionError
 from electrumsv.wallet_database.tables import (AccountRow, InvoiceAccountRow, InvoiceRow,
     InvoiceTable, KeyInstanceRow, MAGIC_UNTOUCHED_BYTEDATA, MasterKeyRow, PaymentRequestRow,
     TransactionDeltaRow, TransactionDeltaKeySummaryRow, TransactionRow, TransactionOutputRow,
     WalletEventTable, WalletEventRow)
-
 
 logs.set_level("debug")
 
@@ -148,6 +147,183 @@ def test_table_masterkeys_crud(db_context: DatabaseContext) -> None:
     assert lines[0].derivation_data == b'234'
 
     table.close()
+
+
+
+
+
+
+@pytest.mark.timeout(8)
+def test_table_masterkeys_secure_update_wal() -> None:
+    wallet_path = os.path.join(tempfile.mkdtemp(), "wallet_secure_update")
+    migration.create_database_file(wallet_path)
+    db_path = wallet_path + DATABASE_EXT
+
+    previous_journal_mode = DatabaseContext.JOURNAL_MODE
+    DatabaseContext.JOURNAL_MODE = JournalModes.WAL
+    db_context = None
+
+    try:
+        db_context = DatabaseContext(wallet_path)
+
+        # Confirm the database is actually using WAL mode.
+        connection = db_context.acquire_connection()
+        try:
+            journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            assert journal_mode.upper() == "WAL"
+        finally:
+            db_context.release_connection(connection)
+
+        legacy_words = b"dummy legacy mnemonic words used for testing only"
+        legacy_data = json.dumps({
+            "xpub": "dummy-xpub",
+            "bip39_words": legacy_words.decode()
+        }).encode()
+        replacement_data = json.dumps({
+            "xpub": "dummy-xpub"
+        }).encode()
+
+        with MasterKeyTable(db_context) as table:
+            with SynchronousWriter() as writer:
+                table.create(
+                    [MasterKeyRow(1, None, 2, legacy_data)],
+                    completion_callback=writer.get_callback())
+                assert writer.succeeded()
+
+            with SynchronousWriter() as writer:
+                table.secure_update_derivation_data(
+                    [(replacement_data, 1)],
+                    completion_callback=writer.get_callback())
+                assert writer.succeeded()
+
+            rows = table.read()
+            assert len(rows) == 1
+            assert rows[0].derivation_data == replacement_data
+
+        # The update has committed. Checkpoint and truncate the WAL.
+        connection = db_context.acquire_connection()
+        try:
+            result = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert result[0] == 0, result
+            assert result[1] == result[2], result
+        finally:
+            db_context.release_connection(connection)
+
+        # Neither the database nor its WAL should retain the old phrase.
+        with open(db_path, "rb") as f:
+            database_bytes = f.read()
+        assert legacy_words not in database_bytes
+
+        wal_path = db_path + "-wal"
+        if os.path.exists(wal_path):
+            with open(wal_path, "rb") as f:
+                wal_bytes = f.read()
+            assert legacy_words not in wal_bytes
+
+    finally:
+        if db_context is not None:
+            db_context.close()
+        DatabaseContext.JOURNAL_MODE = previous_journal_mode
+
+
+
+
+
+@pytest.mark.timeout(8)
+def test_table_masterkeys_secure_update_blocked_checkpoint() -> None:
+    wallet_path = os.path.join(tempfile.mkdtemp(), "wallet_blocked_checkpoint")
+    migration.create_database_file(wallet_path)
+    db_path = wallet_path + DATABASE_EXT
+
+    previous_journal_mode = DatabaseContext.JOURNAL_MODE
+    DatabaseContext.JOURNAL_MODE = JournalModes.WAL
+    db_context = None
+    reader = None
+
+    try:
+        db_context = DatabaseContext(wallet_path)
+
+        legacy_words = b"dummy legacy mnemonic words used for testing only"
+        legacy_data = json.dumps({
+            "xpub": "dummy-xpub",
+            "bip39_words": legacy_words.decode()
+        }).encode()
+        replacement_data = json.dumps({
+            "xpub": "dummy-xpub"
+        }).encode()
+
+        # Confirm the writer connection is using WAL.
+        connection = db_context.acquire_connection()
+        try:
+            journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            assert journal_mode.upper() == "WAL"
+        finally:
+            db_context.release_connection(connection)
+
+        with MasterKeyTable(db_context) as table:
+            with SynchronousWriter() as writer:
+                table.create(
+                    [MasterKeyRow(1, None, 2, legacy_data)],
+                    completion_callback=writer.get_callback())
+                assert writer.succeeded()
+
+        # Establish an older read snapshot.
+        reader = sqlite3.connect(db_path, isolation_level=None)
+        reader.execute("PRAGMA busy_timeout=0")
+        reader.execute("BEGIN")
+        rows = reader.execute(
+            "SELECT derivation_data FROM MasterKeys WHERE masterkey_id=1"
+        ).fetchall()
+        assert len(rows) == 1
+        assert legacy_words.decode() in rows[0][0].decode()
+
+        # The secure update should commit despite the active reader.
+        with MasterKeyTable(db_context) as table:
+            with SynchronousWriter() as writer:
+                table.secure_update_derivation_data(
+                    [(replacement_data, 1)],
+                    completion_callback=writer.get_callback())
+                writer.succeeded()
+
+        # The older reader should prevent WAL truncation.
+        connection = db_context.acquire_connection()
+        try:
+            result = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert result[0] != 0, result
+            assert result[1] >= 0, result
+        finally:
+            db_context.release_connection(connection)
+
+        # Releasing the reader should allow the checkpoint to complete.
+        reader.rollback()
+        reader.close()
+        reader = None
+
+        connection = db_context.acquire_connection()
+        try:
+            result = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert result[0] == 0, result
+            assert result[1] == result[2], result
+        finally:
+            db_context.release_connection(connection)
+
+        with open(db_path, "rb") as f:
+            database_bytes = f.read()
+        assert legacy_words not in database_bytes
+
+        wal_path = db_path + "-wal"
+        if os.path.exists(wal_path):
+            with open(wal_path, "rb") as f:
+                wal_bytes = f.read()
+            assert legacy_words not in wal_bytes
+
+    finally:
+        if reader is not None:
+            reader.close()
+        if db_context is not None:
+            db_context.close()
+        DatabaseContext.JOURNAL_MODE = previous_journal_mode
+
 
 
 @pytest.mark.timeout(8)

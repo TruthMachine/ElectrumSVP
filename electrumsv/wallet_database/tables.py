@@ -577,6 +577,28 @@ class MasterKeyTable(BaseWalletStore):
             db.executemany(self.UPDATE_SQL, datas)
         self._db_context.queue_write(_write, completion_callback, size_hint)
 
+
+    def secure_update_derivation_data(self, entries: Iterable[Tuple[bytes, int]],
+            completion_callback: Optional[CompletionCallbackType]=None) -> None:
+        date_updated = self._get_current_timestamp()
+        datas = []
+        size_hint = 0
+        for data, masterkey_id in entries:
+            datas.append((data, date_updated, masterkey_id))
+            size_hint += len(data)
+
+        def _write(db: sqlite3.Connection):
+            secure_delete = db.execute("PRAGMA secure_delete").fetchone()[0]
+            db.execute("PRAGMA secure_delete=ON")
+            try:
+                db.executemany(self.UPDATE_SQL, datas)
+            finally:
+                db.execute(f"PRAGMA secure_delete={int(secure_delete)}")
+
+        self._db_context.queue_write(_write, completion_callback, size_hint)
+
+
+
     def delete(self, key_ids: Iterable[int],
             completion_callback: Optional[CompletionCallbackType]=None) -> None:
         manyparams = [ (key_id,) for key_id in key_ids ]

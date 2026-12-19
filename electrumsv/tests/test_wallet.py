@@ -8,6 +8,7 @@ import tempfile
 import threading
 from typing import Dict, Optional, List, Set
 import unittest
+import sqlite3
 
 import pytest
 
@@ -21,12 +22,15 @@ from electrumsv.storage import get_categorised_files, WalletStorage, WalletStora
 from electrumsv.wallet import (ImportedPrivkeyAccount, ImportedAddressAccount, MultisigAccount,
     Wallet, StandardAccount, AbstractAccount, DeterministicAccount)
 from electrumsv.wallet_database import DatabaseContext
-from electrumsv.wallet_database.tables import AccountRow, KeyInstanceRow, TransactionDeltaTable
+from electrumsv.wallet_database.tables import (
+    AccountRow, KeyInstanceRow, MasterKeyTable, TransactionDeltaTable)
+from electrumsv.wallet_database.sqlite_support import SynchronousWriter
 
 from .util import setup_async, tear_down_async, TEST_WALLET_PATH
 
 from electrumsv.constants import (DATABASE_EXT, DerivationType, KeystoreTextType, ScriptType,
     StorageKind, CHANGE_SUBPATH, RECEIVING_SUBPATH, KeyInstanceFlag, TxFlags)
+from electrumsv.exceptions import WalletLoadError
 
 
 class _TestableWallet(Wallet):
@@ -1090,3 +1094,106 @@ def test_set_key_history_retries_all_transactions_after_partial_failure(mocker):
 
     assert attempts == [tx_a, tx_b, tx_a, tx_b]
     assert account._sync_state.get_key_history(1) == history
+
+
+def test_wallet_load_state_removes_legacy_bip39_words(tmp_storage):
+    wallet = Wallet(tmp_storage)
+
+    seed_words = "cycle rocket west magnet parrot shuffle foot correct salt library feed song"
+    keystore = from_seed(seed_words, "")
+    masterkey_row = wallet.create_masterkey_from_keystore(keystore)
+
+    legacy_words = b"dummy legacy mnemonic words used for testing only"
+
+    # Inject the legacy field into the stored masterkey derivation data.
+    masterkey_data = keystore.to_derivation_data()
+    masterkey_data["bip39_words"] = legacy_words.decode()
+    legacy_data = json.dumps(masterkey_data).encode()
+
+    with MasterKeyTable(wallet.get_db_context()) as table:
+        with SynchronousWriter() as writer:
+            table.update_derivation_data(
+                [(legacy_data, masterkey_row.masterkey_id)],
+                completion_callback=writer.get_callback())
+            writer.succeeded()
+
+    # Reload the wallet. This should detect and securely remove the field.
+    wallet.load_state()
+
+    with MasterKeyTable(wallet.get_db_context()) as table:
+        rows = table.read()
+        stored_data = json.loads(
+            next(row.derivation_data for row in rows
+                if row.masterkey_id == masterkey_row.masterkey_id))
+
+    assert "bip39_words" not in stored_data
+
+    # Confirm the old marker is no longer present in the database file.
+    db_path = tmp_storage.path + DATABASE_EXT
+    with open(db_path, "rb") as f:
+        database_bytes = f.read()
+
+    assert legacy_words not in database_bytes
+
+
+def test_wallet_load_state_retries_legacy_bip39_cleanup(tmp_storage):
+    wallet = Wallet(tmp_storage)
+
+    seed_words = "cycle rocket west magnet parrot shuffle foot correct salt library feed song"
+    keystore = from_seed(seed_words, "")
+    masterkey_row = wallet.create_masterkey_from_keystore(keystore)
+
+    legacy_words = b"dummy legacy mnemonic words used for testing only"
+
+    # Inject the legacy field into the stored masterkey derivation data.
+    masterkey_data = keystore.to_derivation_data()
+    masterkey_data["bip39_words"] = legacy_words.decode()
+    legacy_data = json.dumps(masterkey_data).encode()
+
+    with MasterKeyTable(wallet.get_db_context()) as table:
+        with SynchronousWriter() as writer:
+            table.update_derivation_data(
+                [(legacy_data, masterkey_row.masterkey_id)],
+                completion_callback=writer.get_callback())
+            writer.succeeded()
+
+    db_path = tmp_storage.path + DATABASE_EXT
+
+    # Hold a WAL read snapshot open so the cleanup checkpoint cannot truncate.
+    reader = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        journal_mode = reader.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        assert journal_mode.upper() == "WAL"
+
+        reader.execute("BEGIN")
+        reader.execute("SELECT name FROM sqlite_master").fetchall()
+
+        # The rewrite should happen, but the blocked checkpoint must fail.
+        with pytest.raises(WalletLoadError):
+            wallet.load_state()
+
+        # The pending marker must survive the failed cleanup.
+        assert wallet._read_pending_secure_cleanup() == [
+            masterkey_row.masterkey_id]
+
+    finally:
+        reader.close()
+
+    # With the reader gone, the next load should retry and finish cleanup.
+    wallet.load_state()
+
+    assert wallet._read_pending_secure_cleanup() == []
+
+    with MasterKeyTable(wallet.get_db_context()) as table:
+        rows = table.read()
+        stored_data = json.loads(
+            next(row.derivation_data for row in rows
+                if row.masterkey_id == masterkey_row.masterkey_id))
+
+    assert "bip39_words" not in stored_data
+
+    # Confirm the old marker is no longer present in the database or WAL.
+    for path in (db_path, db_path + "-wal"):
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                assert legacy_words not in f.read()

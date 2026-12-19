@@ -77,7 +77,7 @@ from .wallet_database.tables import (AccountRow, AccountTable, InvoiceTable,
     KeyInstanceRow, KeyInstanceTable, MasterKeyRow, MasterKeyTable, TransactionTable,
     TransactionOutputTable, TransactionOutputRow, TransactionDeltaTable, TransactionDeltaRow,
     TransactionDeltaSumRow, PaymentRequestTable, PaymentRequestRow, WalletEventRow,
-    WalletEventTable)
+    WalletEventTable, WalletDataRow, WalletDataTable)
 from .wallet_database.sqlite_support import CompletionCallbackType, DatabaseContext, \
     SynchronousWriter
 
@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from electrumsv.devices.hw_wallet.qt import QtPluginBase
 
 logger = logs.get_logger("wallet")
-
+PENDING_SECURE_CLEANUP_KEY = "pending_secure_legacy_bip39_cleanup"
 
 # Helper function
 def make_script_template(pubkeys: list, script_type: Optional['ScriptType'] = None, m: int = 1):
@@ -2628,6 +2628,7 @@ class Wallet(TriggeredCallbacks):
             # shouldn't be, if they are managed separately.
             self._transaction_descriptions = dict(table.read_descriptions())
 
+        pending_cleanup_masterkeys = self._read_pending_secure_cleanup()
         legacy_bip39_masterkeys = []
 
         with MasterKeyTable(self._db_context) as table:
@@ -2669,8 +2670,11 @@ class Wallet(TriggeredCallbacks):
                         raise WalletLoadError(_("Account corrupt, types: %s"), found_types)
                 self.register_account(row.account_id, account)
 
-        for masterkey_id in legacy_bip39_masterkeys:
-            self.update_masterkey_derivation_data(masterkey_id)
+        cleanup_masterkey_ids = list(dict.fromkeys(
+            pending_cleanup_masterkeys + legacy_bip39_masterkeys))
+
+        if cleanup_masterkey_ids:
+            self.securely_remove_legacy_bip39_words(cleanup_masterkey_ids)
 
     def register_account(self, account_id: int, account: AbstractAccount) -> None:
         self._accounts[account_id] = account
@@ -3019,6 +3023,89 @@ class Wallet(TriggeredCallbacks):
         derivation_data = json.dumps(keystore.to_derivation_data()).encode()
         with MasterKeyTable(self.get_db_context()) as table:
             table.update_derivation_data([ (derivation_data, masterkey_id) ])
+
+
+    def _read_pending_secure_cleanup(self) -> List[int]:
+        with WalletDataTable(self.get_db_context()) as table:
+            row = table.get_row(PENDING_SECURE_CLEANUP_KEY)
+
+        if row is None:
+            return []
+
+        if not isinstance(row.value, list) or not all(
+                isinstance(value, int) and not isinstance(value, bool)
+                for value in row.value):
+            raise WalletLoadError(_("Invalid pending secure cleanup record"))
+
+        return row.value
+
+    def _write_pending_secure_cleanup(self, masterkey_ids: Optional[Sequence[int]]) -> None:
+        with WalletDataTable(self.get_db_context()) as table:
+            with SynchronousWriter() as writer:
+                if masterkey_ids is None:
+                    table.delete(PENDING_SECURE_CLEANUP_KEY,
+                        completion_callback=writer.get_callback())
+                else:
+                    table.upsert(
+                        [WalletDataRow(PENDING_SECURE_CLEANUP_KEY,
+                            list(masterkey_ids))],
+                        completion_callback=writer.get_callback())
+                writer.succeeded()
+
+
+
+    def securely_remove_legacy_bip39_words(self, masterkey_ids: Sequence[int]) -> None:
+        masterkey_ids = list(dict.fromkeys(masterkey_ids))
+        if not masterkey_ids:
+            return
+
+        # Persist the pending state before modifying the master-key records.
+        self._write_pending_secure_cleanup(masterkey_ids)
+
+        entries = []
+        for masterkey_id in masterkey_ids:
+            keystore = self.get_keystore(masterkey_id)
+            derivation_data = json.dumps(keystore.to_derivation_data()).encode()
+            entries.append((derivation_data, masterkey_id))
+
+        with MasterKeyTable(self.get_db_context()) as table:
+            with SynchronousWriter() as writer:
+                table.secure_update_derivation_data(entries,
+                    completion_callback=writer.get_callback())
+                writer.succeeded()
+
+        connection = self._db_context.acquire_connection()
+        try:
+            original_busy_timeout = connection.execute(
+                "PRAGMA busy_timeout").fetchone()[0]
+
+            journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            if journal_mode.upper() == "WAL":
+                connection.execute("PRAGMA busy_timeout=250")
+
+                for attempt in range(3):
+                    result = connection.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+
+                    if result[0] == 0 and result[1] == result[2]:
+                        break
+
+                    if attempt < 2:
+                        time.sleep(0.25)
+                else:
+                    raise WalletLoadError(
+                        _("Unable to complete secure cleanup of legacy recovery words"))
+        finally:
+            try:
+                if "original_busy_timeout" in locals():
+                    connection.execute(
+                        f"PRAGMA busy_timeout={original_busy_timeout}")
+            finally:
+                self._db_context.release_connection(connection)
+
+        # Only clear the marker after the checkpoint has succeeded.
+        self._write_pending_secure_cleanup(None)
+
 
     def read_keyinstances(self, mask: Optional[KeyInstanceFlag]=None,
             key_ids: Optional[List[int]]=None) -> List[KeyInstanceRow]:
