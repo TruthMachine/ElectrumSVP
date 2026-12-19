@@ -807,6 +807,7 @@ def test_add_transactions_collects_large_batch_events_once_in_order(tmp_storage)
         {"11" * 32},
     ),
 ])
+
 def test_set_key_history_only_processes_usage_when_membership_changes(
         mocker, initial_history, new_history, expected_processed):
     from electrumsv.wallet import SyncState
@@ -826,6 +827,7 @@ def test_set_key_history_only_processes_usage_when_membership_changes(
             if completion_callback:
                 completion_callback(None)
             return len(updates)
+
 
     class MockWallet:
         def __init__(self):
@@ -895,3 +897,196 @@ def test_set_key_history_only_processes_usage_when_membership_changes(
         metadata = update[1]
         assert metadata.height == height
         assert metadata.fee == 123
+
+
+def test_set_key_history_retries_transaction_usage_after_failure(mocker):
+    from types import SimpleNamespace
+    from electrumsv.wallet import SyncState
+    from electrumsv import wallet as wallet_module
+
+    class MockTransactionCache:
+        def get_flags(self, tx_hash):
+            return TxFlags.HasByteData
+
+        def get_transaction(self, tx_hash):
+            return object()
+
+        def update(self, updates, completion_callback=None):
+            if completion_callback:
+                completion_callback(None)
+            return len(updates)
+
+    class MockWallet:
+        def __init__(self):
+            self._transaction_cache = MockTransactionCache()
+            self.txs_changed_event = threading.Event()
+
+        def trigger_callback(self, *args):
+            pass
+
+        def update_keyinstance_script_types(self, updates):
+            pass
+
+    account = AbstractAccount.__new__(AbstractAccount)
+    account._id = 1
+    account._stopped = False
+    account._logger = logging.getLogger("TestSetKeyHistoryRetry")
+    account.lock = threading.RLock()
+    account._sync_state = SyncState()
+    account._wallet = MockWallet()
+    account._keyinstances = {
+        1: KeyInstanceRow(
+            1, 1, 1, DerivationType.BIP32,
+            json.dumps({"subpath": [0, 1]}),
+            ScriptType.P2PKH, KeyInstanceFlag.IS_ACTIVE, ""
+        )
+    }
+
+    mocker.patch.object(
+        wallet_module,
+        "app_state",
+        SimpleNamespace(app=SimpleNamespace(
+            run_in_thread=lambda callback: callback()
+        ))
+    )
+
+    history = [("11" * 32, 1)]
+    tx_fees = {"11" * 32: 123}
+
+    attempts = []
+
+    def process_key_usage(tx_hash, tx, relevant):
+        attempts.append(tx_hash)
+        if len(attempts) == 1:
+            raise RuntimeError("Injected transaction processing failure")
+        return True
+
+    account.get_relevant_txos = lambda key_id, tx, tx_id: None
+    account.process_key_usage = process_key_usage
+
+    # The first attempt fails while processing transaction usage.
+    with pytest.raises(RuntimeError, match="Injected transaction processing failure"):
+        asyncio.get_event_loop().run_until_complete(
+            account.set_key_history(
+                1, ScriptType.P2PKH, history, tx_fees
+            )
+        )
+
+    assert len(attempts) == 1
+
+    # Repeating identical history should retry the failed transaction.
+    asyncio.get_event_loop().run_until_complete(
+        account.set_key_history(
+            1, ScriptType.P2PKH, history, tx_fees
+        )
+    )
+
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1]
+
+
+
+def test_set_key_history_retries_all_transactions_after_partial_failure(mocker):
+    from types import SimpleNamespace
+    from electrumsv.wallet import SyncState
+    from electrumsv import wallet as wallet_module
+
+    class MockTransactionCache:
+        def get_flags(self, tx_hash):
+            return TxFlags.HasByteData
+
+        def get_transaction(self, tx_hash):
+            return object()
+
+        def update(self, updates, completion_callback=None):
+            if completion_callback:
+                completion_callback(None)
+            return len(updates)
+
+    class MockWallet:
+        def __init__(self):
+            self._transaction_cache = MockTransactionCache()
+            self.txs_changed_event = threading.Event()
+
+        def trigger_callback(self, *args):
+            pass
+
+        def update_keyinstance_script_types(self, updates):
+            pass
+
+    account = AbstractAccount.__new__(AbstractAccount)
+    account._id = 1
+    account._stopped = False
+    account._logger = logging.getLogger(
+        "TestSetKeyHistoryPartialFailure"
+    )
+    account.lock = threading.RLock()
+    account._sync_state = SyncState()
+    account._wallet = MockWallet()
+    account._keyinstances = {
+        1: KeyInstanceRow(
+            1, 1, 1, DerivationType.BIP32,
+            json.dumps({"subpath": [0, 1]}),
+            ScriptType.P2PKH, KeyInstanceFlag.IS_ACTIVE, ""
+        )
+    }
+
+    mocker.patch.object(
+        wallet_module,
+        "app_state",
+        SimpleNamespace(app=SimpleNamespace(
+            run_in_thread=lambda callback: callback()
+        ))
+    )
+
+    history = [
+        ("11" * 32, 1),
+        ("22" * 32, 2),
+    ]
+    tx_fees = {
+        tx_id: 123 for tx_id, _height in history
+    }
+
+    attempts = []
+    failed = False
+
+    def process_key_usage(tx_hash, tx, relevant):
+        nonlocal failed
+        attempts.append(tx_hash)
+
+        # Allow the first transaction to succeed, then fail on the
+        # second transaction during the first notification.
+        if tx_hash == bytes.fromhex("22" * 32) and not failed:
+            failed = True
+            raise RuntimeError("Injected second transaction failure")
+
+        return True
+
+    account.get_relevant_txos = lambda key_id, tx, tx_id: None
+    account.process_key_usage = process_key_usage
+
+    # The first notification processes A, then fails while processing B.
+    with pytest.raises(RuntimeError, match="Injected second transaction failure"):
+        asyncio.get_event_loop().run_until_complete(
+            account.set_key_history(
+                1, ScriptType.P2PKH, history, tx_fees
+            )
+        )
+
+    tx_a = bytes.fromhex("11" * 32)
+    tx_b = bytes.fromhex("22" * 32)
+
+    assert attempts == [tx_a, tx_b]
+
+    # The previous history should have been restored.
+    assert account._sync_state.get_key_history(1) == []
+
+    # Repeating identical history should retry both transactions.
+    asyncio.get_event_loop().run_until_complete(
+        account.set_key_history(
+            1, ScriptType.P2PKH, history, tx_fees
+        )
+    )
+
+    assert attempts == [tx_a, tx_b, tx_a, tx_b]
+    assert account._sync_state.get_key_history(1) == history

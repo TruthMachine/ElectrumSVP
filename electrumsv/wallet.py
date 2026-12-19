@@ -1029,8 +1029,9 @@ class AbstractAccount:
 
     def process_key_usage(self, tx_hash: bytes, tx: Transaction,
             relevant_txos: Optional[List[Tuple[int, XTxOutput]]]) -> bool:
-        with self.transaction_lock:
-            return self._process_key_usage(tx_hash, tx, relevant_txos)
+        with self.lock:
+            with self.transaction_lock:
+                return self._process_key_usage(tx_hash, tx, relevant_txos)
 
     def _process_key_usage(self, tx_hash: bytes, tx: Transaction,
             relevant_txos: Optional[List[Tuple[int, XTxOutput]]]) -> bool:
@@ -1041,9 +1042,17 @@ class AbstractAccount:
 
         base_txo_flags = TransactionOutputFlag.IS_COINBASE if tx.is_coinbase() \
             else TransactionOutputFlag.NONE
+
         tx_deltas: Dict[Tuple[bytes, int], int] = defaultdict(int)
-        new_txos: List[Tuple[bytes, int, int, TransactionOutputFlag, KeyInstanceRow,
-            ScriptTemplate]] = []
+
+        # Stage database and in-memory changes until the database commit succeeds.
+        output_entries: List[TransactionOutputRow] = []
+        new_utxos: List[Tuple[bytes, int, int, TransactionOutputFlag,
+            KeyInstanceRow, Script, Optional[ScriptTemplate]]] = []
+        new_stxos: List[Tuple[bytes, int, int]] = []
+        spent_entries: List[Tuple[TransactionOutputFlag, bytes, int]] = []
+        spent_utxos: List[Tuple[bytes, int, UTXO]] = []
+
         # NOTE(typing) Item "List[Tuple[int, XTxOutput]]" of
         #     "Union[Iterator[Tuple[int, XTxOutput]], List[Tuple[int, XTxOutput]],
         #     enumerate[Any]]" has no attribute "__next__"
@@ -1051,6 +1060,7 @@ class AbstractAccount:
             utxo = self.get_utxo(tx_hash, output_index)
             if utxo is not None:
                 continue
+
             keyinstance_id = self.get_stxo(tx_hash, output_index)
             if keyinstance_id is not None:
                 continue
@@ -1062,16 +1072,20 @@ class AbstractAccount:
             else:
                 continue
 
-            # Search the known candidates to see if we already have this txo's spending input.
             txo_flags = base_txo_flags
+            already_spent = False
+
+            # Search the known candidates to see if we already have this txo's spending input.
             for spend_tx_id, _height in self._sync_state.get_key_history(
                     keyinstance.keyinstance_id):
                 if spend_tx_id == tx_id:
                     continue
+
                 spend_tx_hash = hex_str_to_hash(spend_tx_id)
                 spend_tx = self._wallet._transaction_cache.get_transaction(spend_tx_hash)
                 if spend_tx is None:
                     continue
+
                 for spend_txin in spend_tx.inputs:
                     if spend_txin.prev_hash == tx_hash and spend_txin.prev_idx == output_index:
                         break
@@ -1080,36 +1094,85 @@ class AbstractAccount:
 
                 tx_deltas[(spend_tx_hash, keyinstance.keyinstance_id)] -= output.value
                 txo_flags |= TransactionOutputFlag.IS_SPENT
+                already_spent = True
                 break
 
-            # TODO(rt12) BACKLOG batch create the outputs.
-            self.create_transaction_output(tx_hash, output_index, output.value,
-                txo_flags, keyinstance, script, address)
+            output_entries.append(TransactionOutputRow(tx_hash, output_index,
+                output.value, keyinstance.keyinstance_id, txo_flags))
+
+            if already_spent:
+                new_stxos.append((tx_hash, output_index, keyinstance.keyinstance_id))
+            else:
+                new_utxos.append((tx_hash, output_index, output.value, txo_flags,
+                    keyinstance, script, address))
+
             tx_deltas[(tx_hash, keyinstance.keyinstance_id)] += output.value
 
-        for input_index, input in enumerate(tx.inputs):
+        for input in tx.inputs:
             keyinstance_id = self.get_stxo(input.prev_hash, input.prev_idx)
             if keyinstance_id is not None:
                 continue
+
             utxo = self.get_utxo(input.prev_hash, input.prev_idx)
             if utxo is None:
                 continue
 
-            self.set_utxo_spent(input.prev_hash, input.prev_idx)
+            retained_flags = utxo.flags & TransactionOutputFlag.IS_COINBASE
+            spent_flags = retained_flags | TransactionOutputFlag.IS_SPENT
+
+            spent_entries.append((spent_flags, input.prev_hash, input.prev_idx))
+            spent_utxos.append((input.prev_hash, input.prev_idx, utxo))
+
             tx_deltas[(tx_hash, utxo.keyinstance_id)] -= utxo.value
 
-        if len(tx_deltas):
-            check_keyinstance_ids = set(r[1] for r in tx_deltas.keys())
-            self._wallet.create_or_update_transactiondelta_relative(
-                [ TransactionDeltaRow(k[0], k[1], v) for k, v in tx_deltas.items() ],
-                partial(self.requests.check_paid_requests, check_keyinstance_ids))
+        if not tx_deltas and not output_entries and not spent_entries:
+            return False
+
+        delta_entries = [
+            TransactionDeltaRow(key[0], key[1], value)
+            for key, value in tx_deltas.items()
+        ]
+
+        # Commit outputs, spent flags and deltas together before changing memory.
+        self._wallet.apply_transaction_key_usage(
+            output_entries, spent_entries, delta_entries)
+
+        # The database commit succeeded. Now update the in-memory state.
+        for output_hash, output_index, keyinstance_id in new_stxos:
+            self._stxos[TxoKeyType(output_hash, output_index)] = keyinstance_id
+
+        for output_hash, output_index, value, flags, keyinstance, script, address \
+                in new_utxos:
+            self.register_utxo(output_hash, output_index, value, flags,
+                keyinstance, script, address)
+
+        for spent_hash, spent_index, utxo in spent_utxos:
+            txo_key = TxoKeyType(spent_hash, spent_index)
+            with self._utxos_lock:
+                self._utxos.pop(txo_key)
+                self._frozen_coins.discard(txo_key)
+            self._stxos[txo_key] = utxo.keyinstance_id
+
+        if tx_deltas:
+            check_keyinstance_ids = set(key for _tx_hash, key in tx_deltas.keys())
+
+            try:
+                self.requests.check_paid_requests(check_keyinstance_ids)
+            except Exception:
+                self._logger.exception("Failed checking paid payment requests after transaction "
+                    "key usage processing")
 
             affected_keys = [self._keyinstances[k] for (_x, k) in tx_deltas.keys()]
-            self._wallet.trigger_callback('on_keys_updated', self._id, affected_keys)
 
-            return True
+            try:
+                self._wallet.trigger_callback('on_keys_updated', self._id, affected_keys)
+            except Exception:
+                self._logger.exception("Failed notifying listeners after transaction "
+                    "key usage processing")
 
-        return False
+        return True
+
+
 
     def delete_transaction(self, tx_hash: bytes) -> None:
         # Invoices have foreign key on the transaction.
@@ -1285,6 +1348,8 @@ class AbstractAccount:
             # The history is in immediately usable order. Transactions are listed in ascending
             # block height (height > 0), followed by the unconfirmed (height == 0) and then
             # those with unconfirmed parents (height < 0). [ (tx_hash, tx_height), ... ]
+            previous_history = list(self._sync_state.get_key_history(keyinstance_id))
+
             removed_tx_ids, added_tx_ids = self._sync_state.set_key_history(
                 keyinstance_id, hist)
 
@@ -1335,13 +1400,20 @@ class AbstractAccount:
                         pending_event_count -= 1
 
             if removed_tx_ids or added_tx_ids:
-                for tx_id, tx_height in hist:
-                    tx_hash = hex_str_to_hash(tx_id)
-                    entry_flags = self._wallet._transaction_cache.get_flags(tx_hash)
-                    if entry_flags & TxFlags.HasByteData == TxFlags.HasByteData:
-                        tx = self._wallet._transaction_cache.get_transaction(tx_hash)
-                        relevant_txos = self.get_relevant_txos(keyinstance_id, tx, tx_id)
-                        self.process_key_usage(tx_hash, tx, relevant_txos)
+                try:
+                    for tx_id, tx_height in hist:
+                        tx_hash = hex_str_to_hash(tx_id)
+                        entry_flags = self._wallet._transaction_cache.get_flags(tx_hash)
+                        if entry_flags & TxFlags.HasByteData == TxFlags.HasByteData:
+                            tx = self._wallet._transaction_cache.get_transaction(tx_hash)
+                            relevant_txos = self.get_relevant_txos(keyinstance_id, tx, tx_id)
+                            self.process_key_usage(tx_hash, tx, relevant_txos)
+                except Exception:
+                    # Restore the previous history so a subsequent notification can retry
+                    # transaction key usage processing.
+                    self._sync_state.set_key_history(keyinstance_id, previous_history)
+                    raise
+
 
         # Reaching this stage is the only guaranteed event in triggering post-processing.
         on_event_completed()
@@ -2985,6 +3057,56 @@ class Wallet(TriggeredCallbacks):
             entries: Iterable[Tuple[TransactionOutputFlag, bytes, int]]) -> None:
         with TransactionOutputTable(self.get_db_context()) as table:
             table.update_flags(entries)
+
+    def apply_transaction_key_usage(self,
+            output_entries: Sequence[TransactionOutputRow],
+            spent_entries: Sequence[Tuple[TransactionOutputFlag, bytes, int]],
+            delta_entries: Sequence[TransactionDeltaRow]) -> None:
+        """Atomically persist transaction outputs, spent flags and deltas."""
+        if not output_entries and not spent_entries and not delta_entries:
+            return
+
+        timestamp = int(time.time())
+
+        output_datas = [
+            (*entry, timestamp, timestamp) for entry in output_entries
+        ]
+        delta_update_datas = [
+            (timestamp, entry.value_delta, entry.tx_hash, entry.keyinstance_id)
+            for entry in delta_entries
+        ]
+        delta_insert_datas = [
+            (entry.tx_hash, entry.keyinstance_id, entry.value_delta,
+                timestamp, timestamp)
+            for entry in delta_entries
+        ]
+
+        def _write(db):
+            if output_datas:
+                db.executemany(TransactionOutputTable.CREATE_SQL, output_datas)
+
+            for flags, tx_hash, output_index in spent_entries:
+                cursor = db.execute(TransactionOutputTable.UPDATE_FLAGS_SQL,
+                    (timestamp, flags, tx_hash, output_index))
+                try:
+                    if cursor.rowcount != 1:
+                        raise RuntimeError(
+                            "Expected exactly one transaction output when marking "
+                            f"{hash_to_hex_str(tx_hash)}:{output_index} spent; "
+                            f"updated {cursor.rowcount}"
+                        )
+                finally:
+                    cursor.close()
+
+            if delta_update_datas:
+                db.executemany(TransactionDeltaTable.UPDATE_RELATIVE_SQL,
+                    delta_update_datas)
+                db.executemany(TransactionDeltaTable.CREATE_OR_IGNORE_SQL,
+                    delta_insert_datas)
+
+        with SynchronousWriter() as writer:
+            self.get_db_context().queue_write(_write, writer.get_callback())
+            writer.succeeded()
 
     # This should only be called by an account that holds it's own transaction lock.
     def create_or_update_transactiondelta_relative(self,
