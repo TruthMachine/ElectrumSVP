@@ -359,6 +359,33 @@ class TestLegacyWalletCreation:
         check_legacy_parent_of_imported_privkey_wallet(wallet, keypairs=keypairs,
             password='password')
 
+
+    @unittest.mock.patch('electrumsv.wallet.app_state')
+    def test_imported_privkey_change_password(self, mock_app_state, tmp_storage) -> None:
+        mock_app_state.app = unittest.mock.Mock()
+        wallet = Wallet(tmp_storage)
+        account = wallet.create_account_from_text_entries(KeystoreTextType.PRIVATE_KEYS,
+            ScriptType.P2PKH,
+            [ "KzMFjMC2MPadjvX5Cd7b8AKKjjpBSoRKUTpoAtN6B3J9ezWYyXS6" ],
+            "password")
+
+        keystore = account.get_keystore()
+        keyinstance_datas = keystore.get_keyinstance_derivation_data()
+        assert len(keyinstance_datas) == 1
+        original_data = keyinstance_datas[0][1]
+        original_private_key = pw_decode(original_data['prv'], "password")
+
+        wallet.update_password("new_password", "password")
+
+        # Verify the imported private key was re-encrypted.
+        keyinstance_datas = keystore.get_keyinstance_derivation_data()
+        assert len(keyinstance_datas) == 1
+        updated_data = keyinstance_datas[0][1]
+
+        assert pw_decode(updated_data['prv'], "new_password") == original_private_key
+        with pytest.raises(InvalidPassword):
+            pw_decode(updated_data['prv'], "password")
+
     @unittest.mock.patch('electrumsv.wallet.app_state')
     def test_imported_pubkey(self, mock_app_state, tmp_storage) -> None:
         text = """

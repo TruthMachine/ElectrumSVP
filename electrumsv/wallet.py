@@ -2624,7 +2624,14 @@ class Wallet(TriggeredCallbacks):
     def update_password(self, new_password: str, old_password: Optional[str]=None) -> None:
         assert new_password, "calling code must provide an new password"
         self._storage.put("password-token", pw_encode(os.urandom(32).hex(), new_password))
-        for keystore in self._keystores.values():
+        keystores = list(self._keystores.values())
+        for account in self.get_accounts():
+            keystore = account.get_keystore()
+            if keystore is not None and not any(keystore is existing for existing in keystores):
+                keystores.append(keystore)
+
+        for keystore in keystores:
+
             if keystore.can_change_password():
                 keystore.update_password(new_password, old_password)
                 if keystore.has_masterkey():
