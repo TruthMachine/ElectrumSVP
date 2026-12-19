@@ -1,3 +1,8 @@
+import asyncio
+from types import SimpleNamespace
+
+import aiohttp
+
 from electrumsv.decoy_collector import (
     DecoyCollector,
     BANANABLOCKS_MAX_PENDING_BLOCKS,
@@ -6,11 +11,9 @@ from electrumsv.decoy_collector import (
     RequestBudgetExceeded,
 )
 from electrumsv.decoy_manager import DecoyManager
-import asyncio
-
-import aiohttp
 
 from bitcoinx import Bitcoin, P2PKH_Address
+from python_socks import ProxyType
 
 
 def p2pkh_address_for_script(script):
@@ -506,8 +509,9 @@ def test_collect_historical_manages_http_session(monkeypatch):
         async def __aexit__(self, exc_type, exc_value, traceback):
             session_closed.append(True)
 
-    def fake_client_session(timeout):
+    def fake_client_session(timeout, connector=None):
         captured["timeout"] = timeout
+        captured["connector"] = connector
         return FakeManagedSession()
 
     async def fake_collect_block_metadata(session, local_height):
@@ -543,6 +547,77 @@ def test_collect_historical_manages_http_session(monkeypatch):
     assert captured["process_session"] is captured["session"]
     assert captured["request_budget"].max_requests == 50
     assert session_closed == [True]
+    assert captured["connector"] is None
+
+
+def test_collect_historical_uses_configured_proxy(monkeypatch):
+    manager = DecoyManager()
+    collector = DecoyCollector(manager)
+
+    for kind, expected_type in (
+        ("SOCKS4", "SOCKS4"),
+        ("SOCKS5", "SOCKS5"),
+    ):
+        captured = {}
+
+        proxy = SimpleNamespace(
+            kind=lambda: kind,
+            host=lambda: "127.0.0.1",
+            port=lambda: 9050,
+            username=lambda: "proxy-user",
+            password=lambda: "proxy-password",
+        )
+
+        def fake_proxy_connector(**kwargs):
+            captured.update(kwargs)
+            return "proxy-connector"
+
+        class FakeManagedSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc_value, traceback):
+                pass
+
+        def fake_client_session(timeout, connector=None):
+            captured["session_connector"] = connector
+            return FakeManagedSession()
+
+        async def fake_collect_block_metadata(session, local_height):
+            return 0
+
+        async def fake_process_pending_blocks(session):
+            pass
+
+        monkeypatch.setattr(
+            "electrumsv.decoy_collector.ProxyConnector",
+            fake_proxy_connector,
+        )
+        monkeypatch.setattr(
+            "electrumsv.decoy_collector.aiohttp.ClientSession",
+            fake_client_session,
+        )
+        monkeypatch.setattr(
+            collector,
+            "collect_block_metadata",
+            fake_collect_block_metadata,
+        )
+        monkeypatch.setattr(
+            collector,
+            "process_pending_blocks",
+            fake_process_pending_blocks,
+        )
+
+        asyncio.run(collector.collect_historical(10000, proxy))
+
+        assert captured["proxy_type"] == getattr(ProxyType, expected_type)
+        assert captured["host"] == "127.0.0.1"
+        assert captured["port"] == 9050
+        assert captured["username"] == "proxy-user"
+        assert captured["password"] == "proxy-password"
+        assert captured["rdns"] is True
+        assert captured["session_connector"] == "proxy-connector"
+
 
 
 def test_collect_historical_skips_unavailable_height(monkeypatch):

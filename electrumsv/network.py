@@ -3517,7 +3517,8 @@ class Network(TriggeredCallbacks):
             )
 
             requests_made = await self.decoy_collector.collect_historical(
-                local_height
+                local_height,
+                self.proxy,
             )
 
             self.logger.info(

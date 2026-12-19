@@ -9,6 +9,7 @@ import requests
 import sys
 import time
 from typing import Dict
+from urllib.parse import quote
 
 from aiorpcx import ignore_after, run_in_thread
 
@@ -58,19 +59,50 @@ FIAT_CURRENCIES = {
 
 class ExchangeBase(object):
 
-    def __init__(self):
+    def __init__(self, network=None):
+        self.network = network
         self.history = {}
         self.quotes = {}
 
     def get_json(self, site, get_string):
         # APIs must have https
         url = ''.join(['https://', site, get_string])
-        response = requests.request(
-            'GET',
-            url,
-            headers={'User-Agent': 'ElectrumSV'},
-            timeout=10
-        )
+
+        request_args = {
+            'headers': {'User-Agent': 'ElectrumSV'},
+            'timeout': 10,
+        }
+
+        proxy = self.network.proxy if self.network else None
+
+        if proxy is not None:
+            proxy_schemes = {
+                'SOCKS4': 'socks4a',
+                'SOCKS5': 'socks5h',
+            }
+            scheme = proxy_schemes.get(proxy.kind())
+
+            if scheme is None:
+                raise ValueError(
+                    f'Unsupported exchange-rate proxy type: {proxy.kind()}'
+                )
+
+            auth = ''
+            if proxy.username():
+                username = quote(proxy.username(), safe='')
+                password = quote(proxy.password(), safe='')
+                auth = f'{username}:{password}@'
+
+            proxy_url = (
+                f'{scheme}://{auth}{proxy.host()}:{proxy.port()}'
+            )
+
+            request_args['proxies'] = {
+                'http': proxy_url,
+                'https': proxy_url,
+            }
+
+        response = requests.request('GET', url, **request_args)
         response.raise_for_status()
         return response.json()
 
@@ -392,7 +424,7 @@ class FxTask:
         logger.debug("using exchange %s", name)
         if self.config_exchange() != name:
             self.config.set_key('use_exchange', name, True)
-        self.exchange = class_()
+        self.exchange = class_(self.network)
         # A new exchange means new fx quotes, initially empty.
         self.trigger_history_refresh()
 

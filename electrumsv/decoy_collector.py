@@ -4,6 +4,9 @@ import secrets
 import aiohttp
 import asyncio
 
+from aiohttp_socks import ProxyConnector
+from python_socks import ProxyType
+
 from .bitcoin import address_from_string
 
 
@@ -436,7 +439,7 @@ class DecoyCollector:
         return transactions_processed
 
 
-    async def collect_historical(self, local_height):
+    async def collect_historical(self, local_height, proxy=None):
         """Run historical collection using a managed, verified HTTPS session."""
         if (
             isinstance(local_height, bool)
@@ -459,8 +462,32 @@ class DecoyCollector:
         )
 
         try:
+            connector = None
+
+            if proxy is not None:
+                proxy_types = {
+                    "SOCKS4": ProxyType.SOCKS4,
+                    "SOCKS5": ProxyType.SOCKS5,
+                }
+                proxy_type = proxy_types.get(proxy.kind())
+
+                if proxy_type is None:
+                    raise ValueError(
+                        f"Unsupported decoy collector proxy type: {proxy.kind()}"
+                    )
+
+                connector = ProxyConnector(
+                    host=proxy.host(),
+                    port=proxy.port(),
+                    proxy_type=proxy_type,
+                    username=proxy.username() or None,
+                    password=proxy.password() or None,
+                    rdns=True,
+                )
+
             async with aiohttp.ClientSession(
-                timeout=timeout
+                timeout=timeout,
+                connector=connector,
             ) as session:
                 metadata_requests = await self.collect_block_metadata(
                     session,
