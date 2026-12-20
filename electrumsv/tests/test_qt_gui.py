@@ -1,5 +1,5 @@
-
 import os
+from types import SimpleNamespace
 from typing import Optional
 import unittest
 
@@ -9,6 +9,10 @@ from electrumsv.constants import TxFlags
 from electrumsv.util import format_time
 from electrumsv.wallet import UTXO
 from electrumsv.wallet_database.tables import TxData
+
+from electrumsv.gui.qt.transaction_dialog import (
+    get_incomplete_transaction_value_delta, get_wallet_output_account
+)
 
 
 class MockWhatever:
@@ -137,4 +141,137 @@ class HistoryListTests(unittest.TestCase):
         self.assertNotEqual("...", time_string)
         self.assertEqual(time_string, get_tx_desc(TxStatus.FINAL, 1))
         self.assertEqual(_("unknown"), get_tx_desc(TxStatus.FINAL, False))
+
+
+class WalletOutputAccountTests(unittest.TestCase):
+    def _make_account(self, script):
+        account = MockWhatever()
+        account.get_script_for_id = lambda keyinstance_id: script
+        return account
+
+    def _make_wallet(self, resolutions):
+        wallet = MockWhatever()
+        wallet.resolve_xpubkey = lambda x_pubkey: resolutions.get(x_pubkey)
+        return wallet
+
+    def _make_output(self, x_pubkeys, script_pubkey, value=7000):
+        return SimpleNamespace(
+            x_pubkeys=x_pubkeys,
+            script_pubkey=script_pubkey,
+            script_type=object(),
+            value=value,
+        )
+
+    def test_valid_wallet_output(self):
+        x_pubkey = "valid-key"
+        script = b"wallet-script"
+        account = self._make_account(script)
+        wallet = self._make_wallet({
+            x_pubkey: (account, 42),
+        })
+        output = self._make_output([x_pubkey], script)
+
+        result = get_wallet_output_account(wallet, output)
+
+        self.assertEqual((account, 42), result)
+
+    def test_mismatched_script_is_rejected(self):
+        x_pubkey = "mismatched-key"
+        account = self._make_account(b"different-wallet-script")
+        wallet = self._make_wallet({
+            x_pubkey: (account, 42),
+        })
+        output = self._make_output([x_pubkey], b"external-script")
+
+        result = get_wallet_output_account(wallet, output)
+
+        self.assertEqual((None, -1), result)
+
+    def test_missing_keyinstance_id_is_skipped(self):
+        missing_id_key = "missing-id-key"
+        valid_key = "valid-key"
+        script = b"wallet-script"
+        account = self._make_account(script)
+        wallet = self._make_wallet({
+            missing_id_key: (account, None),
+            valid_key: (account, 42),
+        })
+        output = self._make_output(
+            [missing_id_key, valid_key], script)
+
+        result = get_wallet_output_account(wallet, output)
+
+        self.assertEqual((account, 42), result)
+
+    def test_unresolved_candidate_is_skipped(self):
+        unresolved_key = "unresolved-key"
+        valid_key = "valid-key"
+        script = b"wallet-script"
+        account = self._make_account(script)
+        wallet = self._make_wallet({
+            valid_key: (account, 42),
+        })
+        output = self._make_output(
+            [unresolved_key, valid_key], script)
+
+        result = get_wallet_output_account(wallet, output)
+
+        self.assertEqual((account, 42), result)
+
+    def test_mismatched_candidate_stops_later_candidates(self):
+        first_key = "first-key"
+        second_key = "second-key"
+        script = b"wallet-script"
+        first_account = self._make_account(b"different-script")
+        second_account = self._make_account(script)
+        wallet = self._make_wallet({
+            first_key: (first_account, 10),
+            second_key: (second_account, 42),
+        })
+        output = self._make_output(
+            [first_key, second_key], script)
+
+        result = get_wallet_output_account(wallet, output)
+
+        self.assertEqual((None, -1), result)
+
+    def test_script_type_metadata_alone_does_not_establish_ownership(self):
+        output = self._make_output([], b"external-script")
+        wallet = self._make_wallet({})
+
+        result = get_wallet_output_account(wallet, output)
+
+        self.assertEqual((None, -1), result)
+
+    def test_incomplete_transaction_subtracts_all_inputs(self):
+        wallet = self._make_wallet({})
+        tx = SimpleNamespace(
+            inputs=[
+                SimpleNamespace(value=1000),
+                SimpleNamespace(value=2000),
+            ],
+            outputs=[],
+        )
+
+        result = get_incomplete_transaction_value_delta(wallet, tx)
+
+        self.assertEqual(-3000, result)
+
+    def test_incomplete_transaction_adds_only_wallet_outputs(self):
+        script = b"wallet-script"
+        account = self._make_account(script)
+        wallet = self._make_wallet({
+            "wallet-key": (account, 42),
+        })
+        tx = SimpleNamespace(
+            inputs=[SimpleNamespace(value=5000)],
+            outputs=[
+                self._make_output(["wallet-key"], script),
+                self._make_output(["external-key"], b"external-script"),
+            ],
+        )
+
+        result = get_incomplete_transaction_value_delta(wallet, tx)
+
+        self.assertEqual(2000, result)
 

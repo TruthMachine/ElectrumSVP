@@ -36,7 +36,7 @@ import weakref
 import webbrowser
 
 from PyQt5.QtCore import pyqtSignal, Qt
-from PyQt5.QtGui import QBrush, QCursor, QFont
+from PyQt5.QtGui import QCursor, QFont
 from PyQt5.QtWidgets import (QDialog, QLabel, QMenu, QPushButton, QHBoxLayout,
     QToolTip, QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -61,7 +61,7 @@ from electrumsv.wallet_database.tables import MissingRowError
 import electrumsv.web as web
 
 from .constants import UIBroadcastSource
-from .util import (Buttons, ButtonsLineEdit, ColorScheme, FormSectionWidget, MessageBox,
+from .util import (Buttons, ButtonsLineEdit, FormSectionWidget, MessageBox,
     MessageBoxMixin, MyTreeWidget, read_QIcon, WaitingDialog)
 
 from electrumsv.exceptions import PreviousTransactionsMissingException
@@ -132,6 +132,37 @@ class InvalidAction(Exception):
     pass
 
 
+def get_wallet_output_account(wallet, output: XTxOutput) -> Tuple[Optional[AbstractAccount], int]:
+    for x_pubkey in output.x_pubkeys:
+        result = wallet.resolve_xpubkey(x_pubkey)
+        if result is None:
+            continue
+
+        account, keyinstance_id = result
+        if keyinstance_id is None:
+            continue
+
+        if account.get_script_for_id(keyinstance_id) == output.script_pubkey:
+            return account, keyinstance_id
+
+        # Preserve the original behavior: stop after the first resolved
+        # candidate has a mismatched script.
+        break
+
+    return None, -1
+
+
+def get_incomplete_transaction_value_delta(wallet: 'Wallet',
+        tx: Transaction) -> int:
+    value_delta = 0
+    for tx_input in tx.inputs:
+        value_delta -= tx_input.value
+    for output in tx.outputs:
+        output_account, _ = get_wallet_output_account(wallet, output)
+        if output_account is not None:
+            value_delta += output.value
+    return value_delta
+
 class TxDialog(QDialog, MessageBoxMixin):
     copy_data_ready_signal = pyqtSignal(object, object)
     save_data_ready_signal = pyqtSignal(object, object)
@@ -173,10 +204,6 @@ class TxDialog(QDialog, MessageBoxMixin):
         self.setMinimumWidth(1000)
         self.setWindowTitle(_("Transaction"))
         self._monospace_font = QFont(platform.monospace_font)
-
-        self._change_brush = QBrush(ColorScheme.YELLOW.as_color(background=True))
-        self._receiving_brush = QBrush(ColorScheme.GREEN.as_color(background=True))
-        self._broken_brush = QBrush(ColorScheme.RED.as_color(background=True))
 
         form = FormSectionWidget()
 
@@ -716,16 +743,7 @@ class TxDialog(QDialog, MessageBoxMixin):
 
     def _update_io(self, i_table: MyTreeWidget, o_table: MyTreeWidget) -> None:
         def get_xtxoutput_account(output: XTxOutput) -> Tuple[Optional[AbstractAccount], int]:
-            if output.x_pubkeys:
-                for x_pubkey in output.x_pubkeys:
-                    result = self._main_window._wallet.resolve_xpubkey(x_pubkey)
-                    if result is not None:
-                        account, keyinstance_id = result
-                        if account.get_script_for_id(keyinstance_id) == output.script_pubkey:
-                            return account, keyinstance_id
-                        # TODO: Document when this happens
-                        break
-            return None, -1
+            return get_wallet_output_account(self._main_window._wallet, output)
 
         def get_keyinstance_id(account: AbstractAccount, txo_key: TxoKeyType) -> Optional[int]:
             utxo = account._utxos.get(txo_key)
@@ -824,12 +842,7 @@ class TxDialog(QDialog, MessageBoxMixin):
             item = QTreeWidgetItem([ str(tx_index), account_name, source_text, amount_text ])
             item.setData(InputColumns.INDEX, Roles.TX_HASH, txin.prev_hash)
             item.setData(InputColumns.INDEX, Roles.IS_MINE, is_mine)
-            if is_receiving:
-                item.setBackground(InputColumns.SOURCE, self._receiving_brush)
-            if is_change:
-                item.setBackground(InputColumns.SOURCE, self._change_brush)
-            if is_broken:
-                item.setBackground(InputColumns.SOURCE, self._broken_brush)
+
             item.setTextAlignment(InputColumns.AMOUNT, Qt.AlignRight | Qt.AlignVCenter)
             item.setFont(InputColumns.AMOUNT, self._monospace_font)
             i_table.addTopLevelItem(item)
@@ -881,10 +894,7 @@ class TxDialog(QDialog, MessageBoxMixin):
             item.setData(OutputColumns.INDEX, Roles.IS_MINE, is_change or is_receiving)
             item.setData(OutputColumns.INDEX, Roles.ACCOUNT_ID, account_id)
             item.setData(OutputColumns.INDEX, Roles.KEY_ID, keyinstance_id)
-            if is_receiving:
-                item.setBackground(OutputColumns.DESTINATION, self._receiving_brush)
-            if is_change:
-                item.setBackground(OutputColumns.DESTINATION, self._change_brush)
+
             item.setTextAlignment(OutputColumns.AMOUNT, Qt.AlignRight | Qt.AlignVCenter)
             item.setFont(OutputColumns.AMOUNT, self._monospace_font)
             o_table.addTopLevelItem(item)
@@ -956,14 +966,7 @@ class TxDialog(QDialog, MessageBoxMixin):
         else:
             state = TxFlags.StateReceived
 
-            # For now all inputs must come from the same account.
-            for input in tx.inputs:
-                value_delta -= input.value
-            for output in tx.outputs:
-                # If we know what type of script it is, we sign it's spend (or co-sign it).
-                # We are sending to ourselves or we are receiving change.
-                if output.script_type != ScriptType.NONE:
-                    value_delta += output.value
+            value_delta = get_incomplete_transaction_value_delta(wallet, tx)
 
             s, r = tx.signature_count()
             status = _("Unsigned") if s == 0 else _('Partially signed') + ' (%d/%d)'%(s,r)
