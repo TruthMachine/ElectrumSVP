@@ -50,9 +50,26 @@ class TransactionCache:
             # How many of these can actually be cached is limited by the cache size.
             self._logger.debug("attempting to cache unsettled transaction bytedata")
             rows = self._store.read(TxFlags.HasByteData, TxFlags.HasByteData|TxFlags.StateSettled)
+            cached_count = 0
             for row in rows:
-                self._txdata_cache.set(row[0], Transaction.from_bytes(row[1]))
-            self._logger.debug("matched/cached %d unsettled transactions", len(rows))
+                if not self._validate_transaction_bytes(row[0], row[1]):
+                    self._logger.warning(
+                        "skipping transaction with mismatched hash in startup preload: %s",
+                        hash_to_hex_str(row[0]))
+                    continue
+
+                try:
+                    tx = Transaction.from_bytes(row[1])
+                except Exception:
+                    self._logger.exception(
+                        "skipping transaction with invalid data in startup preload: %s",
+                        hash_to_hex_str(row[0]))
+                    continue
+
+                self._txdata_cache.set(row[0], tx)
+                cached_count += 1
+
+            self._logger.debug("matched/cached %d unsettled transactions", cached_count)
 
     def set_store(self, store: TransactionTable) -> None:
         self._store = store
@@ -65,6 +82,10 @@ class TransactionCache:
         if bytedata is None:
             return True
         return tx_hash == double_sha256(bytedata)
+
+    def _validate_transaction(self, tx_hash: bytes, tx: Transaction) -> None:
+        if not self._validate_transaction_bytes(tx_hash, tx.to_bytes()):
+            raise InvalidDataError(tx_hash)
 
     def _update_unsynced_hash(self, tx_hash: bytes, flags: TxFlags) -> None:
         if flags & TxFlags.HasByteData:
@@ -209,6 +230,10 @@ class TransactionCache:
         the input row's flag to indicate whether to retain the existing bytedata value/flag or
         overwrite them.
         """
+
+        for tx_hash, _, tx, _, _ in inserts:
+            if tx is not None:
+                self._validate_transaction(tx_hash, tx)
         date_added = self._store._get_current_timestamp()
         for i, (tx_hash, metadata, tx, add_flags, description) in enumerate(inserts):
             assert tx_hash not in self._cache, \
@@ -248,6 +273,10 @@ class TransactionCache:
         entry's bytedata/bytedata flag). This differs from add, which sets the flag based on
         the bytedata.
         """
+
+        for tx_hash, _, tx, _ in updates:
+            if tx is not None:
+                self._validate_transaction(tx_hash, tx)
         # For any given update entry there are some nuances to how the update is applied w/ flags.
         update_map = { t[0]: t for t in updates }
         desired_update_hashes = set(update_map)
@@ -544,6 +573,8 @@ class TransactionCache:
                 for row in self._store.read(flags, mask, missing_tx_hashes):
                     if row[2] & TxFlags.HasByteData != 0:
                         bytedata = cast(bytes, row[1])
+                        if not self._validate_transaction_bytes(row[0], bytedata):
+                            raise InvalidDataError(row[0])
                         tx = Transaction.from_bytes(bytedata)
                         results.append((row[0], tx))  # type: ignore
                         self._txdata_cache.set(row[0], tx)

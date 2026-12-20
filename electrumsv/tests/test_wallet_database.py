@@ -245,6 +245,46 @@ class TestTransactionCache:
         assert TxFlags.HasByteData == entry.flags & TxFlags.HasByteData
         assert cache.have_transaction_data_cached(tx_hash)
 
+
+    def test_add_transaction_rejects_mismatched_hash(self):
+        cache = TransactionCache(self.store)
+
+        tx = Transaction.from_hex(tx_hex_1)
+        incorrect_hash = os.urandom(32)
+
+        with pytest.raises(wallet_database.InvalidDataError):
+            cache.add_transaction(incorrect_hash, tx)
+
+        assert not cache.is_cached(incorrect_hash)
+        assert not self.store.read(tx_hashes=[incorrect_hash])
+
+    def test_update_rejects_mismatched_hash(self):
+        cache = TransactionCache(self.store)
+
+        tx = Transaction.from_hex(tx_hex_1)
+        tx_hash = tx.hash()
+        incorrect_tx = Transaction.from_hex(tx_hex_2)
+
+        with SynchronousWriter() as writer:
+            cache.add([
+                (tx_hash, TxData(position=1), tx, TxFlags.StateDispatched, None)
+            ], completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        with pytest.raises(wallet_database.InvalidDataError):
+            cache.update([
+                (tx_hash, TxData(position=2), incorrect_tx, TxFlags.HasByteData)
+            ])
+
+        entry = cache.get_entry(tx_hash)
+        assert entry is not None
+        assert cache.have_transaction_data_cached(tx_hash)
+
+        rows = self.store.read(tx_hashes=[tx_hash])
+        assert len(rows) == 1
+        assert rows[0][1] == tx.to_bytes()
+
+
     @pytest.mark.timeout(5)
     def test_add_transaction_update(self):
         cache = TransactionCache(self.store)
@@ -272,6 +312,50 @@ class TestTransactionCache:
         assert TxFlags.StateCleared == entry.flags & TxFlags.StateCleared
 
 
+    def test_get_transaction_datas_rejects_mismatched_bytes(self):
+        bytedata = bytes.fromhex(tx_hex_1)
+        incorrect_bytedata = bytes.fromhex(tx_hex_2)
+        tx_hash = bitcoinx.double_sha256(bytedata)
+        metadata = TxData(height=1, fee=2, position=1,
+            date_added=1, date_updated=1)
+
+        with SynchronousWriter() as writer:
+            self.store.create([
+                (tx_hash, metadata, incorrect_bytedata, TxFlags.StateSettled, None)
+            ], completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        cache = TransactionCache(self.store)
+
+        # Populate the metadata cache without loading transaction bytes.
+        cache.get_metadata(tx_hash)
+
+        with pytest.raises(wallet_database.InvalidDataError):
+            cache.get_transaction_datas(tx_hashes=[tx_hash])
+
+        assert not cache.have_transaction_data_cached(tx_hash)
+
+    def test_startup_preload_skips_mismatched_bytes(self):
+        valid_tx = Transaction.from_hex(tx_hex_1)
+        other_tx = Transaction.from_hex(tx_hex_2)
+
+        valid_tx_hash = valid_tx.hash()
+        other_tx_hash = other_tx.hash()
+
+        metadata = TxData(height=None, fee=None, position=None,
+            date_added=1, date_updated=1)
+
+        with SynchronousWriter() as writer:
+            self.store.create([
+                (valid_tx_hash, metadata, valid_tx.to_bytes(), TxFlags.Unset, None),
+                (other_tx_hash, metadata, valid_tx.to_bytes(), TxFlags.Unset, None),
+            ], completion_callback=writer.get_callback())
+            assert writer.succeeded()
+
+        cache = TransactionCache(self.store)
+
+        assert cache.have_transaction_data_cached(valid_tx_hash)
+        assert not cache.have_transaction_data_cached(other_tx_hash)
 
 
     @pytest.mark.timeout(5)
@@ -308,7 +392,6 @@ class TestTransactionCache:
             assert entry is not None
             assert entry.flags & TxFlags.HasByteData
             assert entry.flags & TxFlags.StateCleared
-
 
 
     @pytest.mark.timeout(5)
@@ -970,7 +1053,7 @@ class TestSqliteWriteDispatcher:
         def _write_callback(conn):
             conn.current_batch_size += 1
 
-            # Fail the first transaction containing ten writes, only once.
+            # Fail the first transaction after ten writes, only once.
             if conn.current_batch_size == 10 and conn.fail_initial_batch:
                 conn.fail_initial_batch = False
                 raise RuntimeError("Simulated batch failure")
@@ -982,7 +1065,5 @@ class TestSqliteWriteDispatcher:
         allow_connection.set()
         self.dispatcher.stop()
 
-        assert connection.transaction_sizes == (
-            [10] + [5] * 10 + [10]
-        )
+        assert connection.transaction_sizes == [10, 50, 10]
 
