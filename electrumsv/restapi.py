@@ -190,13 +190,14 @@ class AiohttpServer(BaseAiohttpServer):
 
     @web.middleware
     async def authenticate(self, request, handler):
-
-        if self.password == '':
-            # authentication is disabled
-            response = await handler(request)
-            return response
+        if not self.password:
+            return forbidden(
+                Errors.AUTH_CREDENTIALS_INVALID_CODE,
+                Errors.AUTH_CREDENTIALS_INVALID_MESSAGE
+            )
 
         auth_string = request.headers.get('Authorization', None)
+
         if auth_string is None:
             return unauthorized(Errors.AUTH_CREDENTIALS_MISSING_CODE,
                                 Errors.AUTH_CREDENTIALS_MISSING_MESSAGE)

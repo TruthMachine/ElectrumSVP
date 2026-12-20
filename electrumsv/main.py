@@ -386,6 +386,8 @@ def get_config_options():
     read_cli_args()
     parser = get_parser()
     args = parser.parse_args()
+    if args.restapi_password == '':
+        parser.error("REST API password cannot be empty.")
 
     # config is an object passed to various constructors
     config_options = args.__dict__
@@ -397,12 +399,14 @@ def get_config_options():
 
 
 def set_restapi_credentials(config, config_options):
+    restapi_password = config_options.get('restapi_password')
+
     if config_options.get('restapi_username'):
         config._set_key_in_user_config(
             "rpcuser", config_options.get('restapi_username'), save=True)
-    if config_options.get('restapi_password') == '' or config_options.get('restapi_password'):
+    if restapi_password:
         config._set_key_in_user_config(
-            "rpcpassword", config_options.get('restapi_password'), save=True)
+            "rpcpassword", restapi_password, save=True)
 
 
 def main():

@@ -74,10 +74,8 @@ class VerifyingJSONRPCServer(SimpleJSONRPCServer):
             self, requestHandler=VerifyingRequestHandler, *args, **kargs)
 
     def authenticate(self, headers):
-        if self.rpc_password == '':
-            # RPC authentication is disabled
-            return
-
+        if not self.rpc_password:
+            raise RPCAuthCredentialsInvalid()
         auth_string = headers.get('Authorization', None)
         if auth_string is None:
             raise RPCAuthCredentialsMissing()

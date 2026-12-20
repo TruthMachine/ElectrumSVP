@@ -1,8 +1,21 @@
+import asyncio
+from types import SimpleNamespace
+
 from aiohttp import web
 
 import electrumsv
-from electrumsv.restapi import bad_request, Fault, not_found, internal_server_error, \
-    fault_to_http_response, Errors, unauthorized, forbidden, get_network_type
+from electrumsv.restapi import (
+    AiohttpServer,
+    bad_request,
+    Fault,
+    not_found,
+    internal_server_error,
+    fault_to_http_response,
+    Errors,
+    unauthorized,
+    forbidden,
+    get_network_type,
+)
 
 
 class MockAppStateMain():
@@ -86,3 +99,22 @@ def test_get_network_type(monkeypatch):
     assert get_network_type() == 'test'
     monkeypatch.setattr(electrumsv.restapi, 'get_app_state', fake_get_app_state_stn)
     assert get_network_type() == 'stn'
+
+
+def test_authenticate_rejects_empty_password(monkeypatch):
+    monkeypatch.setattr(
+        electrumsv.restapi, 'get_network_type', lambda: 'main'
+    )
+    server = AiohttpServer(username='user', password='')
+    request = SimpleNamespace(headers={})
+
+    async def handler(request):
+        raise AssertionError("Handler must not run without authentication")
+
+    response = asyncio.run(server.authenticate(request, handler))
+
+    assert response.status == 403
+    assert response._body == forbidden(
+        Errors.AUTH_CREDENTIALS_INVALID_CODE,
+        Errors.AUTH_CREDENTIALS_INVALID_MESSAGE
+    )._body

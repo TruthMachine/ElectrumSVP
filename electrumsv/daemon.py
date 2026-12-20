@@ -120,7 +120,7 @@ def get_server(config: SimpleConfig) -> Optional[jsonrpclib.Server]:
         time.sleep(1.0)
 
 
-def get_rpc_credentials(config: SimpleConfig, is_restapi=False) \
+def get_rpc_credentials(config: SimpleConfig) \
         -> Tuple[Optional[str], Optional[str]]:
     rpc_user = config.get('rpcuser', None)
     rpc_password = config.get('rpcpassword', None)
@@ -133,10 +133,17 @@ def get_rpc_credentials(config: SimpleConfig, is_restapi=False) \
         rpc_password = to_string(pw_b64, 'ascii')
         config.set_key('rpcuser', rpc_user)
         config.set_key('rpcpassword', rpc_password, save=True)
-    elif rpc_password == '' and not is_restapi:
-        logger.warning('No password set for RPC API. Access is therefore granted to any users.')
-    elif rpc_password == '' and is_restapi:
-        logger.warning('No password set for REST API. Access is therefore granted to any users.')
+    elif rpc_password == '':
+        logger.warning(
+            'Empty RPC password found. Generating a new authentication password.'
+        )
+        nbits = 128
+        pw_int = random_integer(nbits)
+        pw_b64 = base64.b64encode(
+            pw_int.to_bytes(nbits // 8, 'big'), b'-_')
+        rpc_password = to_string(pw_b64, 'ascii')
+        config.set_key('rpcpassword', rpc_password, save=True)
+
     return rpc_user, rpc_password
 
 
@@ -183,7 +190,7 @@ class Daemon(DaemonThread):
         if os.environ.get('RESTAPI_PORT'):
             restapi_port = int(cast(str, os.environ.get('RESTAPI_PORT')))
 
-        username, password = get_rpc_credentials(config, is_restapi=True)
+        username, password = get_rpc_credentials(config)
         self.rest_server = AiohttpServer(host=host, port=restapi_port, username=username,
                                          password=password)
 
