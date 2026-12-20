@@ -758,6 +758,20 @@ def _txid_from_hex(tx_hex: str) -> str:
     return digest[::-1].hex()
 
 
+def _transaction_hex_matches_txid(txid: str, tx_hex: str) -> bool:
+    """Return whether raw transaction hex matches its declared TXID."""
+    if not isinstance(txid, str) or not isinstance(tx_hex, str):
+        return False
+
+    if not txid or not tx_hex:
+        return False
+
+    try:
+        return _txid_from_hex(tx_hex) == txid.lower()
+    except (ValueError, TypeError):
+        return False
+
+
 def _get_wallet_db_path_for_beef(account):
     """Resolve the wallet SQLite path without depending on the caller."""
     try:
@@ -849,17 +863,27 @@ def _get_wallet_tx_metadata(wallet_db_path, txid):
         return None
 
 
+
 def _get_transaction_hex_for_beef(account, txid):
     """
-    Get raw transaction hex.
+    Get raw transaction hex, accepting only bytes that match the TXID.
 
     Order:
       1. Wallet transaction object
       2. Existing CACHE
       3. ElectrumX blockchain.transaction.get
     """
+
     # Wallet
     if account is not None:
+        if not isinstance(txid, str) or len(txid) != 64:
+            return None
+
+        try:
+            bytes.fromhex(txid)
+        except ValueError:
+            return None
+
         for key in (txid, bytes.fromhex(txid)):
             try:
                 tx_obj = account.get_transaction(key)
@@ -867,20 +891,30 @@ def _get_transaction_hex_for_beef(account, txid):
                 if tx_obj:
                     hex_str = tx_obj.serialize().hex()
 
-                    if hex_str:
+                    if _transaction_hex_matches_txid(txid, hex_str):
                         return hex_str
+
+                    if hex_str:
+                        print(
+                            "WALLET TXID/HEX MISMATCH:",
+                            txid,
+                        )
 
             except Exception:
                 continue
 
     # Existing cache
     cached = CACHE.get(txid, {})
+    hex_str = cached.get("hex")
 
-    if cached:
-        hex_str = cached.get("hex")
-
-        if hex_str:
+    if hex_str:
+        if _transaction_hex_matches_txid(txid, hex_str):
             return hex_str
+
+        print(
+            "CACHED TXID/HEX MISMATCH:",
+            txid,
+        )
 
     # ElectrumX
     try:
@@ -892,7 +926,13 @@ def _get_transaction_hex_for_beef(account, txid):
         hex_str = response.get("result")
 
         if hex_str:
-            return hex_str
+            if _transaction_hex_matches_txid(txid, hex_str):
+                return hex_str
+
+            print(
+                "ELECTRUMX TXID/HEX MISMATCH:",
+                txid,
+            )
 
     except Exception as e:
         print(
@@ -1207,20 +1247,33 @@ def _build_dependency_chain(
 
             try:
                 calculated_txid = _txid_from_hex(tx_hex)
-
-                if calculated_txid != txid:
-                    print(
-                        "WARNING: TXID/HEX MISMATCH:",
-                        txid,
-                        "calculated=",
-                        calculated_txid,
-                    )
             except Exception as e:
+                if depth == 0:
+                    raise ValueError(
+                        f"TXID/HEX calculation failed for subject {txid}"
+                    ) from e
+
                 print(
-                    "TXID CALCULATION ERROR:",
+                    "DEPENDENCY TXID CALCULATION ERROR:",
                     txid,
                     repr(e),
                 )
+                return False
+
+            if calculated_txid != txid:
+                if depth == 0:
+                    raise ValueError(
+                        f"TXID/HEX mismatch: expected {txid}, "
+                        f"calculated {calculated_txid}"
+                    )
+
+                print(
+                    "DEPENDENCY TXID/HEX MISMATCH:",
+                    txid,
+                    "calculated=",
+                    calculated_txid,
+                )
+                return False
 
             # -------------------------------------------------
             # Wallet metadata
@@ -1950,6 +2003,13 @@ def build_beef(tx, account=None, slim=False, retries=3, delay=0.5):
             f"BEEF construction failed: no transaction hex for {txid}"
         )
 
+    if not _transaction_hex_matches_txid(
+        txid,
+        beef_data["hex"],
+    ):
+        raise RuntimeError(
+            f"BEEF construction failed: TXID/HEX mismatch for {txid}"
+        )
     # ---------------------------------------------------------
     # Cache the complete subject BEEF.
     #
@@ -1981,12 +2041,22 @@ def build_beef(tx, account=None, slim=False, retries=3, delay=0.5):
             dep_txid,
             {},
         )
+        existing_hex = cached_dep.get("hex")
+
+        if existing_hex and not _transaction_hex_matches_txid(
+            dep_txid,
+            existing_hex,
+        ):
+            print(
+                "BREAD CACHE TXID/HEX MISMATCH:",
+                dep_txid,
+            )
+            cached_dep.pop("hex", None)
 
         cached_dep.update({
             "format": "BREAD",
             "version": 2,
             "txid": dep_txid,
-            "hex": item.get("hex"),
             "blockheight": item.get(
                 "blockheight",
                 -1,
@@ -1996,7 +2066,13 @@ def build_beef(tx, account=None, slim=False, retries=3, delay=0.5):
                 False,
             ),
         })
+        item_hex = item.get("hex")
 
+        if item_hex and _transaction_hex_matches_txid(
+            dep_txid,
+            item_hex,
+        ):
+            cached_dep["hex"] = item_hex
         if item.get("merkle"):
             cached_dep["merkle"] = item["merkle"]
 
@@ -2514,6 +2590,16 @@ def build_beef_for_address(
             except Exception:
                 tx_hex = None
 
+            if tx_hex and not _transaction_hex_matches_txid(
+                txid,
+                tx_hex,
+            ):
+                print(
+                    "ADDRESS CACHED TXID/HEX MISMATCH:",
+                    txid,
+                )
+                tx_hex = None
+
             if not tx_hex:
 
                 try:
@@ -2529,6 +2615,16 @@ def build_beef_for_address(
                         txid,
                         repr(e),
                     )
+
+            if tx_hex and not _transaction_hex_matches_txid(
+                txid,
+                tx_hex,
+            ):
+                print(
+                    "ADDRESS TXID/HEX MISMATCH:",
+                    txid,
+                )
+                tx_hex = None
 
             transaction_item = {
                 "txid": txid,
@@ -2586,6 +2682,16 @@ def build_beef_for_address(
                     txid,
                     repr(e),
                 )
+
+        if subject_hex and not _transaction_hex_matches_txid(
+            txid,
+            subject_hex,
+        ):
+            print(
+                "UNCONFIRMED ADDRESS TXID/HEX MISMATCH:",
+                txid,
+            )
+            subject_hex = None
 
         if not subject_hex:
 
@@ -2708,6 +2814,27 @@ def build_beef_for_address(
             transactions_by_id[
                 txid
             ] = subject_item
+
+
+    # -----------------------------------------------------
+    # Validate all transaction bytes before exporting.
+    # -----------------------------------------------------
+
+    for txid, item in transactions_by_id.items():
+
+        tx_hex = item.get("hex")
+
+        if tx_hex and not _transaction_hex_matches_txid(
+            txid,
+            tx_hex,
+        ):
+            print(
+                "ADDRESS DEPENDENCY TXID/HEX MISMATCH:",
+                txid,
+            )
+
+            item["hex"] = None
+
 
     # ---------------------------------------------------------
     # Convert transaction map into stable list
@@ -2869,14 +2996,22 @@ def build_beef_for_address(
             dep_txid,
             {},
         )
+        existing_hex = cached_dep.get("hex")
+
+        if existing_hex and not _transaction_hex_matches_txid(
+            dep_txid,
+            existing_hex,
+        ):
+            print(
+                "BREAD CACHE TXID/HEX MISMATCH:",
+                dep_txid,
+            )
+            cached_dep.pop("hex", None)
 
         cached_dep.update({
             "format": "BREAD",
             "version": 2,
             "txid": dep_txid,
-            "hex": item.get(
-                "hex"
-            ),
             "blockheight": item.get(
                 "blockheight",
                 -1,
@@ -2894,6 +3029,14 @@ def build_beef_for_address(
                 [],
             ),
         })
+
+        item_hex = item.get("hex")
+
+        if item_hex and _transaction_hex_matches_txid(
+            dep_txid,
+            item_hex,
+        ):
+            cached_dep["hex"] = item_hex
 
         if item.get("merkle"):
 
@@ -3046,10 +3189,31 @@ def open_simple_verification_window(main_window: QWidget, account, beef_or_tx=No
                     utxo["merkle"] = cached_tx.get("merkle")
                 if cached_tx.get("header") and not utxo.get("header"):
                     utxo["header"] = cached_tx.get("header")
-                self._utxo_tx_cache[txid] = cached_tx.get("hex")
+                cached_hex = cached_tx.get("hex")
+                if cached_hex and _transaction_hex_matches_txid(txid, cached_hex):
+                    self._utxo_tx_cache[txid] = cached_hex
+                else:
+                    self._utxo_tx_cache[txid] = None
+                    if cached_hex:
+                        print("VERIFICATION CACHE TXID/HEX MISMATCH:", txid)
+
             if self.tx_obj:
                 txid_main = self.tx_obj.txid()
-                self._utxo_tx_cache.setdefault(txid_main, CACHE.get(txid_main, {}).get("hex"))
+                cached_main_hex = CACHE.get(txid_main, {}).get("hex")
+
+                if cached_main_hex and _transaction_hex_matches_txid(
+                    txid_main,
+                    cached_main_hex,
+                ):
+                    self._utxo_tx_cache.setdefault(txid_main, cached_main_hex)
+                else:
+                    self._utxo_tx_cache.setdefault(txid_main, None)
+                    if cached_main_hex:
+                        print(
+                            "VERIFICATION MAIN CACHE TXID/HEX MISMATCH:",
+                            txid_main,
+                        )
+
 
             self.hex_thread = None
             self.setWindowTitle(f"BREAD Proof - {title_str}")
@@ -3157,7 +3321,24 @@ def open_simple_verification_window(main_window: QWidget, account, beef_or_tx=No
             # Only run parallel fetching for address tab
             if self.full_beef.get("txid"):
                 return  # TX tab: handled synchronously for stability
-            remaining = [t for t in txids if not self._utxo_tx_cache.get(t) and not (CACHE.get(t, {}).get("hex"))]
+            remaining = [
+                t for t in txids
+                if not (
+                    self._utxo_tx_cache.get(t)
+                    and _transaction_hex_matches_txid(
+                        t,
+                        self._utxo_tx_cache[t],
+                    )
+                )
+                and not (
+                    CACHE.get(t, {}).get("hex")
+                    and _transaction_hex_matches_txid(
+                        t,
+                        CACHE[t]["hex"],
+                    )
+                )
+            ]
+
             if not remaining:
                 return
             self._stop_hex_fetcher()
@@ -3186,6 +3367,16 @@ def open_simple_verification_window(main_window: QWidget, account, beef_or_tx=No
                         hex_str = resp.get("result")
                     except Exception:
                         hex_str = None
+
+                if hex_str and not _transaction_hex_matches_txid(
+                    txid_main,
+                    hex_str,
+                ):
+                    print(
+                        "VERIFICATION TX TAB TXID/HEX MISMATCH:",
+                        txid_main,
+                    )
+                    hex_str = None
                 if hex_str:
                     self._utxo_tx_cache[txid_main] = hex_str
                     c = CACHE.setdefault(txid_main, {})
@@ -3196,6 +3387,16 @@ def open_simple_verification_window(main_window: QWidget, account, beef_or_tx=No
                         pass
 
         def _on_hex_fetched(self, txid, hex_str):
+            if hex_str and not _transaction_hex_matches_txid(
+                txid,
+                hex_str,
+            ):
+                print(
+                    "VERIFICATION ADDRESS TXID/HEX MISMATCH:",
+                    txid,
+                )
+                hex_str = None
+
             if hex_str:
                 self._utxo_tx_cache[txid] = hex_str
                 c = CACHE.setdefault(txid, {})
@@ -3294,7 +3495,11 @@ def open_simple_verification_window(main_window: QWidget, account, beef_or_tx=No
                             break
 
                 if tx_hex:
-                    tx_entry["hex"] = tx_hex
+                    if _transaction_hex_matches_txid(txid, tx_hex):
+                        tx_entry["hex"] = tx_hex
+                    else:
+                        print("VERIFICATION EXPORT TXID/HEX MISMATCH:", txid)
+
 
             self.beef_data = beef_view
 
