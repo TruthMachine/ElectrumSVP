@@ -22,9 +22,9 @@ FINAL_CONFIG_VERSION = 2
 def is_tails() -> bool:
     """Detect if running on TAILS OS."""
     try:
-        with open("/etc/os-version", "r") as f:
+        with open("/etc/os-release", "r") as f:
             content = f.read()
-        return "TAILS" in content
+        return "tails" in content.lower()
     except Exception:
         return False
 

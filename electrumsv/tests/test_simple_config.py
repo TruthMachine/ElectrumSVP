@@ -6,7 +6,24 @@ import sys
 import tempfile
 import unittest
 
-from electrumsv.simple_config import (SimpleConfig, read_user_config)
+from unittest.mock import mock_open, patch
+
+from electrumsv.simple_config import (SimpleConfig, read_user_config, is_tails)
+
+
+class TestTailsDetection(unittest.TestCase):
+
+    def test_detects_tails_from_os_release(self):
+        tails_release = 'NAME="Tails"\nID=tails\nID_LIKE=debian\n'
+
+        with patch("builtins.open", mock_open(read_data=tails_release)):
+            self.assertTrue(is_tails())
+
+    def test_does_not_detect_ubuntu_as_tails(self):
+        ubuntu_release = 'NAME="Ubuntu"\nID=ubuntu\nID_LIKE=debian\n'
+
+        with patch("builtins.open", mock_open(read_data=ubuntu_release)):
+            self.assertFalse(is_tails())
 
 
 class Test_SimpleConfig(unittest.TestCase):
