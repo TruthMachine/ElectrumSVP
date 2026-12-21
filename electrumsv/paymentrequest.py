@@ -283,6 +283,12 @@ class PaymentRequest:
         payment_memo = "Paid using ElectrumSV"
         payment = Payment(self.merchant_data, transaction_hex, payment_memo)
 
+        try:
+            _validate_payment_url(self.payment_url, self.payment_url)
+        except Bip270Exception as e:
+            self.error = e.args[0]
+            return False
+
         parsed_url = urllib.parse.urlparse(self.payment_url)
         response = self._make_request(parsed_url.geturl(), payment.to_json())
         if response.get_status_code() not in (200, 201, 202):
@@ -297,18 +303,30 @@ class PaymentRequest:
             return False
 
         ack_json = response.get_content()
-        ack_data = json.loads(ack_json)
 
-        # Handcash response.
-        # https://handcash.github.io/handcash-merchant-integration/#/merchant-payments?id=examples
-        if "success" in ack_data and ack_data["success"] is True:
-            return True
-
-        # BIP270 response.
+        # Parse and validate the acknowledgement.
         try:
-            payment_ack = PaymentACK.from_json(ack_json)
-        except Bip270Exception as e:
-            self.error = e.args[0]
+            if len(ack_json) > PaymentACK.MAXIMUM_JSON_LENGTH:
+                raise Bip270Exception(_("Invalid payment ACK, too large"))
+
+            ack_data = json.loads(ack_json)
+
+            if not isinstance(ack_data, dict):
+                raise Bip270Exception(_("Invalid payment acknowledgement"))
+
+            # BIP270 response.
+            payment_ack = PaymentACK.from_dict(ack_data)
+
+        except (Bip270Exception, json.JSONDecodeError, TypeError, AttributeError) as e:
+            self.error = str(e)
+            return False
+
+        if payment_ack.payment.transaction_hex != transaction_hex:
+            self.error = _("Payment acknowledgement transaction does not match")
+            return False
+
+        if payment_ack.payment.merchant_data != self.merchant_data:
+            self.error = _("Payment acknowledgement merchant data does not match")
             return False
 
         logger.debug("PaymentACK message received: memo=%r", payment_ack.memo)
@@ -316,7 +334,17 @@ class PaymentRequest:
 
     # The following function and classes is abstracted to allow unit testing.
     def _make_request(self, url, message):
-        r = requests.post(url, data=message, headers=ACK_HEADERS, verify=ca_path)
+        from electrumsv.proxy_utils import proxy_request
+
+        r = proxy_request(
+            "POST",
+            url,
+            data=message,
+            headers=ACK_HEADERS,
+            verify=ca_path,
+            timeout=30,
+            allow_redirects=False,
+        )
         return self._RequestsResponseWrapper(r)
 
     class _RequestsResponseWrapper:
@@ -423,19 +451,56 @@ class PaymentACK:
         return cls.from_dict(data)
 
 
+def _validate_payment_url(payment_url: str, approved_url: str) -> None:
+    def get_origin(url: str):
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError as e:
+            raise Bip270Exception(_("Invalid payment request URL")) from e
+
+        if (parsed.scheme.lower() != "https" or not parsed.hostname or
+                parsed.username is not None or parsed.password is not None or
+                parsed.fragment):
+            raise Bip270Exception(_("Invalid payment request URL"))
+
+        try:
+            port = parsed.port if parsed.port is not None else 443
+        except ValueError:
+            raise Bip270Exception(_("Invalid payment request URL"))
+
+        return parsed.scheme.lower(), parsed.hostname.lower(), port
+
+    if get_origin(payment_url) != get_origin(approved_url):
+        raise Bip270Exception(_("Payment URL does not match the approved server"))
+
+
 def get_payment_request(url: str) -> PaymentRequest:
     error = None
     response = None
     data: Any = None
-    u = urllib.parse.urlparse(url)
+    try:
+        u = urllib.parse.urlparse(url)
+    except ValueError as e:
+        raise Bip270Exception(_("Invalid payment request URL")) from e
 
     if u.scheme == 'https' and u.hostname:
-        try:
-            response = requests.request(
-                'GET', url, headers=REQUEST_HEADERS, timeout=30, verify=ca_path
-            )
-            response.raise_for_status()
+        _validate_payment_url(url, url)
 
+        try:
+            from electrumsv.proxy_utils import proxy_request
+
+            response = proxy_request(
+                'GET', url,
+                headers=REQUEST_HEADERS,
+                timeout=30,
+                verify=ca_path,
+                allow_redirects=False
+            )
+
+            if 300 <= response.status_code < 400:
+                raise Bip270Exception(_("Payment request server redirected the connection"))
+
+            response.raise_for_status()
             # Guard against `bitcoin:`-URIs with invalid payment request URLs
             contentType = response.headers.get("Content-Type", "")
             if "application/json" not in contentType:
@@ -459,4 +524,12 @@ def get_payment_request(url: str) -> PaymentRequest:
     if error:
         raise Bip270Exception(error)
 
-    return PaymentRequest.from_json(data)
+    try:
+        payment_request = PaymentRequest.from_json(data)
+    except (json.JSONDecodeError, TypeError, AttributeError) as e:
+        raise Bip270Exception(_("Invalid payment request data")) from e
+
+    if payment_request.payment_url:
+        _validate_payment_url(payment_request.payment_url, url)
+
+    return payment_request

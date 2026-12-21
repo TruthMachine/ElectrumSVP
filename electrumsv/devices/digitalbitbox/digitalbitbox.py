@@ -10,7 +10,7 @@ import json
 import math
 import os
 import re
-import requests
+from electrumsv.proxy_utils import proxy_request
 import struct
 import time
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
@@ -712,7 +712,7 @@ class DigitalBitboxPlugin(HW_PluginBase):
             EncodeAES_base64(key_s, json.dumps(payload).encode('ascii')).decode('ascii'),
         )
         try:
-            requests.post(url, args)
+            proxy_request("POST", url, data=args)
         except Exception as e:
             self.handler.show_error(str(e))
 

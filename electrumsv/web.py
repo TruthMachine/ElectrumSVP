@@ -36,9 +36,7 @@ from .bitcoin import COIN, is_address_valid
 from .exceptions import Bip270Exception
 from .i18n import _
 from .logs import logs
-#from .networks import Net
-from .networks_mainnet import SVMainnet
-Net = SVMainnet
+from .networks import Net
 from .util import format_satoshis_plain
 
 
@@ -110,7 +108,7 @@ class URIError(Exception):
     pass
 
 
-def parse_URI(uri: str, on_pr=None, on_pr_error=None) -> Dict[str, Any]:
+def parse_URI(uri: str) -> Dict[str, Any]:
     if is_address_valid(uri):
         return {'address': uri}
 
@@ -158,21 +156,22 @@ def parse_URI(uri: str, on_pr=None, on_pr_error=None) -> Dict[str, Any]:
     if 'exp' in out:
         out['exp'] = int(out['exp'])
 
-    payment_url = out.get('r')
-    if on_pr and payment_url:
-        def get_payment_request_thread():
-            from . import paymentrequest
-            try:
-                request = paymentrequest.get_payment_request(payment_url)
-            except Bip270Exception as e:
-                if on_pr_error:
-                    on_pr_error(e.args[0])
-                    return
-                raise e
-            if on_pr:
-                on_pr(request)
-        t = threading.Thread(target=get_payment_request_thread)
-        t.setDaemon(True)
-        t.start()
-
     return out
+
+
+def fetch_payment_request(payment_url: str, on_pr, on_pr_error=None) -> None:
+    def get_payment_request_thread():
+        from . import paymentrequest
+        try:
+            request = paymentrequest.get_payment_request(payment_url)
+        except Bip270Exception as e:
+            if on_pr_error:
+                on_pr_error(e.args[0])
+                return
+            raise
+        if on_pr:
+            on_pr(request)
+
+    t = threading.Thread(target=get_payment_request_thread)
+    t.setDaemon(True)
+    t.start()

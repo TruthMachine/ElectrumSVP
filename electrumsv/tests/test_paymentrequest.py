@@ -125,6 +125,166 @@ class TestPaymentACK(unittest.TestCase):
 
 
 class TestPaymentRequest(unittest.TestCase):
+    def test_send_payment_ack_matches(self):
+        payment = paymentrequest.Payment("merchant_data", "transaction_hex")
+        ack_json = paymentrequest.PaymentACK(payment).to_json()
+
+        class PaymentRequestTestable(paymentrequest.PaymentRequest):
+            def _make_request(self, url, message):
+                return TestPaymentRequest._FakeRequestResponse(
+                    200, "OK", ack_json.encode("utf-8")
+                )
+
+        pr = PaymentRequestTestable(
+            [paymentrequest.Output(P2PKH_SCRIPT)],
+            payment_url="https://merchant.example/pay",
+            merchant_data="merchant_data"
+        )
+
+        self.assertTrue(pr.send_payment(None, "transaction_hex"))
+
+    def test_send_payment_ack_rejects_wrong_transaction(self):
+        payment = paymentrequest.Payment("merchant_data", "different_transaction")
+        ack_json = paymentrequest.PaymentACK(payment).to_json()
+
+        class PaymentRequestTestable(paymentrequest.PaymentRequest):
+            def _make_request(self, url, message):
+                return TestPaymentRequest._FakeRequestResponse(
+                    200, "OK", ack_json.encode("utf-8")
+                )
+
+        pr = PaymentRequestTestable(
+            [paymentrequest.Output(P2PKH_SCRIPT)],
+            payment_url="https://merchant.example/pay",
+            merchant_data="merchant_data"
+        )
+
+        self.assertFalse(pr.send_payment(None, "transaction_hex"))
+        self.assertIn("transaction", pr.error.lower())
+
+    def test_send_payment_ack_rejects_wrong_merchant_data(self):
+        payment = paymentrequest.Payment("different_merchant_data", "transaction_hex")
+        ack_json = paymentrequest.PaymentACK(payment).to_json()
+
+        class PaymentRequestTestable(paymentrequest.PaymentRequest):
+            def _make_request(self, url, message):
+                return TestPaymentRequest._FakeRequestResponse(
+                    200, "OK", ack_json.encode("utf-8")
+                )
+
+        pr = PaymentRequestTestable(
+            [paymentrequest.Output(P2PKH_SCRIPT)],
+            payment_url="https://merchant.example/pay",
+            merchant_data="merchant_data"
+        )
+
+        self.assertFalse(pr.send_payment(None, "transaction_hex"))
+        self.assertIn("merchant data", pr.error.lower())
+
+    def test_send_payment_rejects_malformed_ack_json(self):
+        class PaymentRequestTestable(paymentrequest.PaymentRequest):
+            def _make_request(self, url, message):
+                return TestPaymentRequest._FakeRequestResponse(
+                    200, "OK", b'not json'
+                )
+
+        pr = PaymentRequestTestable(
+            [paymentrequest.Output(P2PKH_SCRIPT)],
+            payment_url="https://merchant.example/pay",
+            merchant_data="merchant_data"
+        )
+
+        self.assertFalse(pr.send_payment(None, "transaction_hex"))
+        self.assertIsNotNone(pr.error)
+
+    def test_send_payment_rejects_non_dict_ack_json(self):
+        class PaymentRequestTestable(paymentrequest.PaymentRequest):
+            def _make_request(self, url, message):
+                return TestPaymentRequest._FakeRequestResponse(
+                    200, "OK", b'null'
+                )
+
+        pr = PaymentRequestTestable(
+            [paymentrequest.Output(P2PKH_SCRIPT)],
+            payment_url="https://merchant.example/pay",
+            merchant_data="merchant_data"
+        )
+
+        self.assertFalse(pr.send_payment(None, "transaction_hex"))
+        self.assertIsNotNone(pr.error)
+
+    def test_send_payment_rejects_malformed_nested_ack_payment(self):
+        class PaymentRequestTestable(paymentrequest.PaymentRequest):
+            def _make_request(self, url, message):
+                return TestPaymentRequest._FakeRequestResponse(
+                    200, "OK", b'{"payment": null}'
+                )
+
+        pr = PaymentRequestTestable(
+            [paymentrequest.Output(P2PKH_SCRIPT)],
+            payment_url="https://merchant.example/pay",
+            merchant_data="merchant_data"
+        )
+
+        self.assertFalse(pr.send_payment(None, "transaction_hex"))
+        self.assertIsNotNone(pr.error)
+
+
+    def test_validate_payment_url_same_origin(self):
+        paymentrequest._validate_payment_url(
+            "https://merchant.example/pay",
+            "https://merchant.example/request"
+        )
+
+    def test_validate_payment_url_rejects_different_host(self):
+        with self.assertRaises(paymentrequest.Bip270Exception):
+            paymentrequest._validate_payment_url(
+                "https://attacker.example/pay",
+                "https://merchant.example/request"
+            )
+
+    def test_validate_payment_url_rejects_different_port(self):
+        with self.assertRaises(paymentrequest.Bip270Exception):
+            paymentrequest._validate_payment_url(
+                "https://merchant.example:8443/pay",
+                "https://merchant.example/request"
+            )
+
+    def test_validate_payment_url_rejects_http(self):
+        with self.assertRaises(paymentrequest.Bip270Exception):
+            paymentrequest._validate_payment_url(
+                "http://merchant.example/pay",
+                "https://merchant.example/request"
+            )
+
+    def test_validate_payment_url_rejects_credentials(self):
+        with self.assertRaises(paymentrequest.Bip270Exception):
+            paymentrequest._validate_payment_url(
+                "https://user:password@merchant.example/pay",
+                "https://merchant.example/request"
+            )
+
+    def test_validate_payment_url_rejects_fragment(self):
+        with self.assertRaises(paymentrequest.Bip270Exception):
+            paymentrequest._validate_payment_url(
+                "https://merchant.example/pay#fragment",
+                "https://merchant.example/request"
+            )
+
+    def test_validate_payment_url_rejects_malformed_port(self):
+        with self.assertRaises(paymentrequest.Bip270Exception):
+            paymentrequest._validate_payment_url(
+                "https://merchant.example:invalid/pay",
+                "https://merchant.example/request"
+            )
+
+    def test_validate_payment_url_rejects_malformed_ipv6(self):
+        with self.assertRaises(paymentrequest.Bip270Exception):
+            paymentrequest._validate_payment_url(
+                "https://[invalid-ipv6/pay",
+                "https://merchant.example/request"
+            )
+
     def test_dict_optional_fields_unused(self):
         outputs = [ paymentrequest.Output(P2PKH_SCRIPT) ]
         original = paymentrequest.PaymentRequest(outputs)
@@ -265,3 +425,7 @@ class TestPaymentRequest(unittest.TestCase):
         response_status = payment_request.send_payment(TRANSACTION_HEX)
         self.assertFalse(response_status)
         self.assertEqual("reason: content", payment_request.error)
+
+    def test_get_payment_request_rejects_malformed_url(self):
+        with self.assertRaises(paymentrequest.Bip270Exception):
+            paymentrequest.get_payment_request("https://[invalid-ipv6/pay")

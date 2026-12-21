@@ -2024,7 +2024,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
         )
 
 
-
     def pay_to_URI(self, URI: str) -> None:
         if not URI:
             return
@@ -2035,16 +2034,47 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin):
 
         send_view = self.get_send_view(self._account_id)
         try:
-            out = web.parse_URI(URI, send_view.on_payment_request,
-                send_view.payment_request_import_error)
+            out = web.parse_URI(URI)
         except Exception as e:
             self.show_error(str(e))
             return
+
         self.show_send_tab()
 
         payment_url = out.get('r')
         if payment_url:
+            import urllib.parse
+
+            try:
+                parsed_url = urllib.parse.urlsplit(payment_url)
+                port = parsed_url.port
+            except ValueError:
+                self.show_error(_("Payment request URL is malformed."))
+                return
+
+            if (parsed_url.scheme != 'https' or not parsed_url.hostname or
+                    parsed_url.username is not None or
+                    parsed_url.password is not None or parsed_url.fragment):
+                self.show_error(_("Payment request URL must use HTTPS and have a valid hostname."))
+                return
+
+            hostname = parsed_url.hostname
+            server_display = hostname if port in (None, 443) else f"{hostname}:{port}"
+
+            if not self.question(
+                _("This payment URI wants to retrieve a payment request from:\n\n"
+                  "{}\n\nDo you want to connect to this server?").format(server_display),
+                title=_("Confirm payment request"),
+                icon=QMessageBox.Warning
+            ):
+                return
+
             send_view.prepare_for_payment_request()
+            web.fetch_payment_request(
+                payment_url,
+                send_view.on_payment_request,
+                send_view.payment_request_import_error
+            )
             return
 
         send_view.set_payment_request_data(out)

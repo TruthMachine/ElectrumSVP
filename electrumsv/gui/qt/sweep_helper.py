@@ -15,7 +15,6 @@ import socket
 import ssl
 import math
 
-import requests
 import socks
 import hashlib
 from bitcoinx import PrivateKey, Address, SigHash, Script
@@ -26,6 +25,7 @@ from electrumsv.transaction import Transaction, XTxInput, XTxOutput
 from electrumsv.exceptions import ExcessiveFee
 from electrumsv.keystore import is_address_valid
 from electrumsv.networks import SVMainnet
+from electrumsv.proxy_utils import proxy_request
 
 logger = logging.getLogger("sweep")
 
@@ -193,10 +193,11 @@ def get_utxos_bananablocks(address: str) -> List[Dict]:
         }
         logger.info("Using Tor proxy for BananaBlocks request")
 
-    r = requests.get(
+    r = proxy_request(
+        "GET",
         url,
         timeout=10,
-        proxies=proxies
+        proxies=proxies,
     )
 
     r.raise_for_status()
@@ -269,10 +270,11 @@ def get_utxos_whatsonchain(address: str) -> List[Dict]:
             "Using Tor proxy for WhatsonChain request"
         )
 
-    r = requests.get(
+    r = proxy_request(
+        "GET",
         url,
         timeout=10,
-        proxies=proxies
+        proxies=proxies,
     )
 
     r.raise_for_status()

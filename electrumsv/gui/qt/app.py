@@ -373,11 +373,20 @@ class SVApplication(QApplication):
             return
 
         def f():
-            import requests
             try:
-                response = requests.request(
-                    'GET', "https://electrumsv.io/release.json",
-                    headers={'User-Agent' : 'ElectrumSV'}, timeout=10)
+                from electrumsv.proxy_utils import proxy_request
+
+                url = "https://electrumsv.io/release.json"
+                headers = {"User-Agent": "ElectrumSV"}
+
+                response = proxy_request(
+                    "GET",
+                    url,
+                    headers=headers,
+                    timeout=10,
+                )
+
+                response.raise_for_status()
                 result = response.json()
                 self._on_update_check(True, result)
             except Exception:

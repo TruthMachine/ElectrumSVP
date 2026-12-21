@@ -32,7 +32,6 @@ from functools import partial
 import json
 import time
 from typing import List, NamedTuple, Set
-from xmlrpc.client import ServerProxy
 
 from bitcoinx import PublicKey, bip32_key_from_string
 
@@ -47,10 +46,11 @@ from electrumsv.transaction import Transaction
 from electrumsv.wallet import MultisigAccount, AbstractAccount
 
 from electrumsv.gui.qt.util import WaitingDialog
+from xmlrpc.client import ServerProxy
 
+from electrumsv.proxy_utils import get_proxy_settings, SocksSafeTransport
 
 logger = logs.get_logger("cosignerpool")
-server = ServerProxy('https://cosigner.electrum.org/', allow_none=True)
 
 
 class CosignerItem(NamedTuple):
@@ -75,7 +75,7 @@ class Listener(util.DaemonThread):
         self.received: Set[str] = set()
 
     def clear(self, keyhash_hex: str) -> None:
-        server.delete(keyhash_hex)
+        cosigner_request("delete", keyhash_hex)
         self.received.remove(keyhash_hex)
 
     def run(self) -> None:
@@ -88,7 +88,7 @@ class Listener(util.DaemonThread):
                 if item.keyhash_hex in self.received:
                     continue
                 try:
-                    message = server.get(item.keyhash_hex)
+                    message = cosigner_request("get", item.keyhash_hex)
                 except Exception as e:
                     logger.error("cannot contact cosigner pool")
                     time.sleep(30)
@@ -187,7 +187,7 @@ class CosignerPool:
                 )))
 
         def send_message() -> None:
-            server.put(item.keyhash_hex, message)
+            cosigner_request("put", item.keyhash_hex, message)
 
         account_id = account.get_id()
         for item in self._items:
@@ -240,3 +240,18 @@ class CosignerPool:
         txdict = json.loads(message)
         tx = Transaction.from_dict(txdict)
         window.show_transaction(account, tx, prompt_if_unsaved=True)
+
+
+def cosigner_request(method, *args):
+    proxy = get_proxy_settings()
+
+    transport = None
+    if proxy is not None:
+        transport = SocksSafeTransport(proxy)
+
+    with ServerProxy(
+        'https://cosigner.electrum.org/',
+        allow_none=True,
+        transport=transport,
+    ) as server:
+        return getattr(server, method)(*args)

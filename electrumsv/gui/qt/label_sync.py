@@ -27,7 +27,7 @@ from functools import partial
 import json
 import hashlib
 import os
-import requests
+from electrumsv.proxy_utils import proxy_request
 import threading
 from typing import Any, Optional
 
@@ -142,7 +142,7 @@ class LabelSync(object):
         elif method == 'POST' and data:
             kwargs['data'] = json.dumps(data)
             kwargs['headers']['Content-Type'] = 'application/json'
-        response = requests.request(method, url, **kwargs)
+        response = proxy_request(method, url, **kwargs)
         if response.status_code != 200:
             raise Exception(response.status_code, response.text)
         response = response.json()
