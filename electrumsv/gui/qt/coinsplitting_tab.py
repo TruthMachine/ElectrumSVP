@@ -94,7 +94,10 @@ class CoinSplittingTab(QWidget):
 
         unused_key = self._account.get_fresh_keys(CHANGE_SUBPATH, 1)[0]
         script = self._account.get_script_for_id(unused_key.keyinstance_id)
-        coins = self._account.get_utxos(exclude_frozen=True, mature=True)
+        coins = [
+            coin for coin in self._account.get_utxos(exclude_frozen=True, mature=True)
+            if not self._account.is_frozen_key(coin.keyinstance_id)
+        ]
         outputs = [ XTxOutput(all, script) ]
         outputs.extend(self._account.create_extra_outputs(coins, outputs, force=True))
         try:
@@ -211,7 +214,10 @@ class CoinSplittingTab(QWidget):
             self._cleanup_tx_created()
 
     def _ask_send_split_transaction(self) -> None:
-        coins = self._account.get_utxos(exclude_frozen=True, mature=True)
+        coins = [
+            coin for coin in self._account.get_utxos(exclude_frozen=True, mature=True)
+            if not self._account.is_frozen_key(coin.keyinstance_id)
+        ]
         # Verify that our dust receiving address is in the available UTXOs, if it isn't, the
         # process has failed in some unexpected way.
         for coin in coins:
