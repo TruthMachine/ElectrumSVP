@@ -1,6 +1,7 @@
-
 #!/usr/bin/env python
 
+import hashlib
+import hmac
 import os
 import sys
 import subprocess
@@ -11,6 +12,33 @@ import time
 from electrumsv.platform import platform
 from electrumsv.startup import base_dir
 from electrumsv.qrtransport import QRReassembler, is_animated_qr
+
+# SHA-256 of the trusted CalinsQRReader executable committed with ElectrumSVP.
+CALINSQRREADER_SHA256 = (
+    "9fabce0191b0f85aa527944f96495a589ca68f527c39ba9227b84f74cbe70b29"
+)
+
+
+def _verify_calinsqrreader(path):
+    digest = hashlib.sha256()
+
+    try:
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(65536), b''):
+                digest.update(chunk)
+    except OSError as e:
+        raise RuntimeError(
+            "Cannot verify QR scanner helper."
+        ) from e
+
+    if not hmac.compare_digest(
+        digest.hexdigest(),
+        CALINSQRREADER_SHA256
+    ):
+        raise RuntimeError(
+            "QR scanner helper failed integrity verification. "
+            "Refusing to execute it."
+        )
 
 
 def _scan_barcode_qt(device='', max_duration=120):
@@ -397,6 +425,8 @@ def scan_barcode_osx(max_duration=120):
         raise RuntimeError(
             "Cannot start QR scanner; helper app not found."
         )
+
+    _verify_calinsqrreader(prog)
 
     p = None
 
