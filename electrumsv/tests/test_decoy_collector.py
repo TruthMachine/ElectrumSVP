@@ -131,7 +131,7 @@ def test_fetch_json_returns_response_data():
 
     assert result == expected_data
     assert session.request_url == "https://bananablocks.com/api/v1/test"
-    assert session.request_headers["User-Agent"]
+    assert session.request_headers is None
     assert session.request_ssl is True
 
 

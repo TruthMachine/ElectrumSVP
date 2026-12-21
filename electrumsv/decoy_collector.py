@@ -13,7 +13,6 @@ from .bitcoin import address_from_string
 logger = logging.getLogger(__name__)
 
 BANANABLOCKS_API = "https://bananablocks.com/api/v1"
-BANANABLOCKS_USER_AGENT = "ElectrumSVP-Decoy-Collector/1.0"
 BANANABLOCKS_TIMEOUT = 20
 BANANABLOCKS_REQUEST_DELAY = 1.0
 
@@ -101,13 +100,8 @@ class DecoyCollector:
         if budget is not None:
             await budget.acquire()
 
-        headers = {
-            "User-Agent": BANANABLOCKS_USER_AGENT,
-        }
-
         async with session.get(
             url,
-            headers=headers,
             ssl=True,
         ) as response:
             response.raise_for_status()
