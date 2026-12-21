@@ -3665,10 +3665,22 @@ class Network(TriggeredCallbacks):
                             if script_hash not in failed_hashes
                         )
 
+                    except asyncio.CancelledError:
+                        if session._closed_event.is_set():
+                            self.logger.info(
+                                "Decoy subscription interrupted because "
+                                "the main session closed"
+                            )
+                            break
+
+                        # Preserve cancellation of the monitor itself.
+                        raise
+
                     except (TaskTimeout, RPCError) as e:
                         self.logger.warning(
                             "Decoy subscription setup failed: %s", e
                         )
+
                     except Exception:
                         self.logger.exception(
                             "Unexpected error subscribing to decoys"
