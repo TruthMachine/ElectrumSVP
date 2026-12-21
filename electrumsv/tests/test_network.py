@@ -91,7 +91,7 @@ def test_subscribe_to_triples_batches_at_10000():
 
     asyncio.run(session.subscribe_to_triples(account, triples))
 
-    assert batch_sizes == [10000, 1]
+    assert batch_sizes == [500] * 20 + [1]
     assert account.request_count == 10001
     assert account.response_count == 10001
 
@@ -376,58 +376,50 @@ def test_decoy_notifications_are_filtered():
     ]
 
 
-def test_subscribe_to_decoys_continues_after_rpc_error():
-    script_hashes = [
-        f'{index:064x}' for index in range(1, 4)
-    ]
-    failed_hash = script_hashes[0]
-    attempted = []
+def test_subscribe_to_decoys_uses_batch_subscriptions():
+    batch_sizes = []
 
-    session = make_session(lambda requests: [])
+    def result_factory(requests):
+        batch_sizes.append(len(requests))
+        return [
+            f'status-{params[0]}'
+            for method, params in requests
+        ]
 
-    async def fake_send_request(method, params):
-        script_hash = params[0]
-        attempted.append(script_hash)
-
-        if script_hash == failed_hash:
-            raise RPCError(1, 'simulated rejection')
-
-        return f'status-{script_hash}'
-
-    session.send_request = fake_send_request
+    script_hashes = [f'{index:064x}' for index in range(1, 21)]
+    session = make_session(result_factory)
 
     asyncio.run(session.subscribe_to_decoys(script_hashes))
 
-    assert attempted == script_hashes
+    assert batch_sizes == [20]
     assert session._decoy_hashes == set(script_hashes)
-    session.logger.warning.assert_called_once()
+
+    # Decoy status notifications must not enter the wallet queue.
+    assert session._network._on_status_queue.put_nowait.call_count == 0
 
 
-def test_subscribe_to_decoys_continues_after_timeout():
-    script_hashes = [
-        f'{index:064x}' for index in range(4, 7)
-    ]
-    failed_hash = script_hashes[0]
-    attempted = []
+def test_subscribe_to_decoys_continues_after_batch_failure():
+    batch_sizes = []
 
-    session = make_session(lambda requests: [])
+    def result_factory(requests):
+        batch_sizes.append(len(requests))
 
-    async def fake_send_request(method, params):
-        script_hash = params[0]
-        attempted.append(script_hash)
+        if len(requests) == 20:
+            raise RPCError(1, 'simulated batch failure')
 
-        if script_hash == failed_hash:
-            raise TaskTimeout(1)
+        return [
+            f'status-{params[0]}'
+            for method, params in requests
+        ]
 
-        return f'status-{script_hash}'
-
-    session.send_request = fake_send_request
+    script_hashes = [f'{index:064x}' for index in range(1, 21)]
+    session = make_session(result_factory)
 
     asyncio.run(session.subscribe_to_decoys(script_hashes))
 
-    assert attempted == script_hashes
+    assert batch_sizes == [20, 10, 10]
     assert session._decoy_hashes == set(script_hashes)
-    session.logger.warning.assert_called_once()
+    assert session._network._on_status_queue.put_nowait.call_count == 0
 
 
 def test_subscribe_to_decoys_skips_wallet_hashes():
@@ -435,16 +427,19 @@ def test_subscribe_to_decoys_skips_wallet_hashes():
     decoy_hash = f'{11:064x}'
     attempted = []
 
-    session = make_session(lambda requests: [])
+    def result_factory(requests):
+        attempted.extend(
+            params[0] for method, params in requests
+        )
+        return [
+            f'status-{params[0]}'
+            for method, params in requests
+        ]
+
+    session = make_session(result_factory)
 
     # Simulate a hash already registered as a wallet subscription.
     session._keyinstance_map[wallet_hash] = (123, None)
-
-    async def fake_send_request(method, params):
-        attempted.append(params[0])
-        return f'status-{params[0]}'
-
-    session.send_request = fake_send_request
 
     asyncio.run(
         session.subscribe_to_decoys([wallet_hash, decoy_hash])
@@ -455,41 +450,68 @@ def test_subscribe_to_decoys_skips_wallet_hashes():
 
 
 def test_collect_decoys_tops_up_pool_to_twenty():
-    initial_hashes = [f'{index:064x}' for index in range(1, 7)]
-    final_hashes = [f'{index:064x}' for index in range(1, 21)]
-
-    manager = Mock()
-    manager.select_hashes.side_effect = [
-        initial_hashes,
-        final_hashes,
+    historical_candidates = [
+        {
+            "script_hash": f'{index:064x}',
+            "history_source": "BananaBlocks",
+            "history_count": 1,
+        }
+        for index in range(1, 7)
     ]
 
+    local_candidates = [
+        {
+            "script_hash": f'{index:064x}',
+            "history_source": "local-random",
+            "history_count": 0,
+        }
+        for index in range(7, 21)
+    ]
+
+    manager = Mock()
+    manager.candidates = list(historical_candidates)
+    manager.load_pool.side_effect = lambda: None
+
     collector = Mock()
-    collector.collect_blank.return_value = 14
+
+    def collect_blank(count):
+        assert count == 14
+        manager.candidates.extend(local_candidates)
+        return 14
+
+    collector.collect_blank.side_effect = collect_blank
 
     network = Network.__new__(Network)
     network.decoy_manager = manager
     network.decoy_collector = collector
-    network.decoy_hashes = []
     network.logger = Mock()
 
     async def run_collection():
         network.decoy_hashes_ready_event = asyncio.Event()
+
+        async def collect_historical():
+            pass
+
+        network._collect_historical_decoys = collect_historical
         await network._collect_decoys()
 
     asyncio.run(run_collection())
 
-    assert collector.collect_blank.call_count == 1
+    manager.load_pool.assert_called_once_with()
     collector.collect_blank.assert_called_once_with(14)
 
-    assert manager.select_hashes.call_count == 2
-    manager.select_hashes.assert_any_call(20)
+    assert len(manager.candidates) == 20
+    assert len({
+        candidate["script_hash"]
+        for candidate in manager.candidates
+    }) == 20
 
-    assert network.decoy_hashes == final_hashes
-    assert len(network.decoy_hashes) == 20
-    assert len(set(network.decoy_hashes)) == 20
+    assert sum(
+        candidate["history_source"] == "local-random"
+        for candidate in manager.candidates
+    ) == 14
+
     assert network.decoy_hashes_ready_event.is_set()
-
 
 def test_prepare_history_update_ignores_unsubscribed_hash():
     session = make_session(lambda requests: [])
@@ -807,11 +829,10 @@ def test_process_status_batch_records_batch_timeout():
     session._history_timeout_count = 0
     session._history_timeout_last_log = time.monotonic()
 
-    with pytest.raises(TaskTimeout):
-        asyncio.run(session._process_status_batch([
-            (script_hashes[0], 'status1'),
-            (script_hashes[1], 'status2'),
-        ]))
+    asyncio.run(session._process_status_batch([
+        (script_hashes[0], 'status1'),
+        (script_hashes[1], 'status2'),
+    ]))
 
     assert session._history_timeout_count == 2
 
@@ -981,3 +1002,218 @@ async def test_maintenance_supervisor_restarts_after_unexpected_error(
 
     assert worker_calls == [item, item]
     assert sleep_calls == [3]
+
+
+def make_decoy_monitor_network(wallets, selections, sessions):
+    network = Network.__new__(Network)
+
+    network.logger = Mock()
+    network.decoy_hashes_ready_event = asyncio.Event()
+    network.decoy_hashes_ready_event.set()
+    network.decoy_wallets_changed_event = asyncio.Event()
+
+    network._active_wallets = {
+        wallet: None for wallet in wallets
+    }
+
+    network.decoy_manager = Mock()
+    network.decoy_manager.select_hashes_for_wallet.side_effect = (
+        lambda secret, server_identity, count:
+            selections[secret]
+    )
+
+    network.sessions = []
+
+    session_queue = asyncio.Queue()
+    for session in sessions:
+        session_queue.put_nowait(session)
+
+    async def get_main_session():
+        return await session_queue.get()
+
+    network._main_session = get_main_session
+
+    return network
+
+
+class FakeDecoyWallet:
+    def __init__(self, secret):
+        self.secret = secret
+
+    def get_decoy_subscription_secret(self):
+        return self.secret
+
+
+class FakeDecoySession:
+    def __init__(self, server):
+        self.server = server
+        self._closed_event = asyncio.Event()
+        self.subscriptions = asyncio.Queue()
+
+    async def subscribe_to_decoys(self, hashes):
+        await self.subscriptions.put(list(hashes))
+        return []
+
+
+@pytest.mark.asyncio
+async def test_decoy_monitor_aggregates_and_deduplicates_wallets():
+    server = SimpleNamespace(
+        host="example.com",
+        port=50002,
+        protocol="s",
+    )
+
+    wallet_a = FakeDecoyWallet(b"a" * 32)
+    wallet_b = FakeDecoyWallet(b"b" * 32)
+
+    hashes_a = [f"{i:064x}" for i in range(1, 21)]
+    hashes_b = [f"{i:064x}" for i in range(11, 31)]
+
+    session = FakeDecoySession(server)
+
+    network = make_decoy_monitor_network(
+        [wallet_a, wallet_b],
+        {
+            wallet_a.secret: hashes_a,
+            wallet_b.secret: hashes_b,
+        },
+        [session],
+    )
+
+    network.sessions.append(session)
+
+    monitor_task = asyncio.create_task(
+        network._monitor_decoy_subscriptions()
+    )
+
+    try:
+        subscribed = await asyncio.wait_for(
+            session.subscriptions.get(), timeout=1
+        )
+
+        expected = list(dict.fromkeys(hashes_a + hashes_b))
+
+        assert subscribed == expected
+        assert len(subscribed) == 30
+        assert network.decoy_manager.select_hashes_for_wallet.call_count == 2
+
+    finally:
+        monitor_task.cancel()
+        await asyncio.gather(
+            monitor_task,
+            return_exceptions=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_decoy_monitor_adds_wallet_incrementally():
+    server = SimpleNamespace(
+        host="example.com",
+        port=50002,
+        protocol="s",
+    )
+
+    wallet_a = FakeDecoyWallet(b"a" * 32)
+    wallet_b = FakeDecoyWallet(b"b" * 32)
+
+    hashes_a = [f"{i:064x}" for i in range(1, 21)]
+    hashes_b = [f"{i:064x}" for i in range(11, 31)]
+
+    session = FakeDecoySession(server)
+
+    network = make_decoy_monitor_network(
+        [wallet_a],
+        {
+            wallet_a.secret: hashes_a,
+            wallet_b.secret: hashes_b,
+        },
+        [session],
+    )
+
+    network.sessions.append(session)
+
+    monitor_task = asyncio.create_task(
+        network._monitor_decoy_subscriptions()
+    )
+
+    try:
+        first_subscription = await asyncio.wait_for(
+            session.subscriptions.get(), timeout=1
+        )
+
+        assert first_subscription == hashes_a
+
+        # Add another wallet while retaining the existing session.
+        network._active_wallets[wallet_b] = None
+        network.decoy_wallets_changed_event.set()
+
+        second_subscription = await asyncio.wait_for(
+            session.subscriptions.get(), timeout=1
+        )
+
+        # Only the 10 hashes not already subscribed should be added.
+        assert second_subscription == hashes_b[10:]
+        assert len(second_subscription) == 10
+
+        assert len(network.sessions) == 1
+
+    finally:
+        monitor_task.cancel()
+        await asyncio.gather(
+            monitor_task,
+            return_exceptions=True,
+        )
+
+@pytest.mark.asyncio
+async def test_decoy_monitor_restores_subscriptions_after_reconnect():
+    server = SimpleNamespace(
+        host="example.com",
+        port=50002,
+        protocol="s",
+    )
+
+    wallet = FakeDecoyWallet(b"a" * 32)
+    hashes = [f"{i:064x}" for i in range(1, 21)]
+
+    session1 = FakeDecoySession(server)
+    session2 = FakeDecoySession(server)
+
+    network = make_decoy_monitor_network(
+        [wallet],
+        {wallet.secret: hashes},
+        [session1, session2],
+    )
+
+    network.sessions.append(session1)
+
+    monitor_task = asyncio.create_task(
+        network._monitor_decoy_subscriptions()
+    )
+
+    try:
+        first_subscription = await asyncio.wait_for(
+            session1.subscriptions.get(), timeout=1
+        )
+
+        assert first_subscription == hashes
+
+        # Simulate the first session closing.
+        network.sessions.remove(session1)
+        session1._closed_event.set()
+
+        # The monitor should obtain the replacement session and
+        # restore the wallet's subscriptions.
+        network.sessions.append(session2)
+
+        second_subscription = await asyncio.wait_for(
+            session2.subscriptions.get(), timeout=1
+        )
+
+        assert second_subscription == hashes
+
+    finally:
+        monitor_task.cancel()
+        await asyncio.gather(
+            monitor_task,
+            return_exceptions=True,
+        )

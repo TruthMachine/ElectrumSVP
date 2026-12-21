@@ -752,3 +752,92 @@ def test_select_pending_blocks_rejects_invalid_limits(tmp_path):
             raise AssertionError(
                 "Invalid selection limits were accepted"
             )
+
+def test_deterministic_selection_is_repeatable(tmp_path):
+    pool_dir = tmp_path / "pool"
+
+    low = [make_candidate(1, seed) for seed in range(1, 7)]
+    medium = [make_candidate(5, seed) for seed in range(7, 10)]
+    blank = [make_candidate(0, seed) for seed in range(10, 13)]
+
+    write_pool(str(pool_dir), low=low, medium=medium, blank=blank)
+
+    manager = DecoyManager(pool_dir=str(pool_dir))
+    manager.load_pool(import_json=True)
+
+    secret = bytes(range(32))
+    server = ("sv.electrumr.sv", 50002, "SSL")
+
+    first = manager.select_hashes_for_wallet(secret, server, 8)
+    second = manager.select_hashes_for_wallet(secret, server, 8)
+
+    assert first == second
+    assert len(first) == 8
+    assert len(set(first)) == 8
+
+
+def test_deterministic_selection_varies_by_wallet_and_server(tmp_path):
+    pool_dir = tmp_path / "pool"
+
+    candidates = [
+        make_candidate(1, seed) for seed in range(1, 31)
+    ]
+    write_pool(str(pool_dir), low=candidates)
+
+    manager = DecoyManager(pool_dir=str(pool_dir))
+    manager.load_pool(import_json=True)
+
+    secret_a = bytes(range(32))
+    secret_b = bytes(range(1, 33))
+    server_a = ("sv.electrumr.sv", 50002, "SSL")
+    server_b = ("other.example", 50002, "SSL")
+
+    selection_a = manager.select_hashes_for_wallet(
+        secret_a, server_a, 10
+    )
+    selection_b = manager.select_hashes_for_wallet(
+        secret_b, server_a, 10
+    )
+    selection_c = manager.select_hashes_for_wallet(
+        secret_a, server_b, 10
+    )
+
+    assert selection_a != selection_b
+    assert selection_a != selection_c
+
+
+def test_deterministic_selection_preserves_category_preferences(tmp_path):
+    pool_dir = tmp_path / "pool"
+
+    low = [make_candidate(1, seed) for seed in range(1, 5)]
+    medium = [make_candidate(5, seed) for seed in range(5, 8)]
+    blank = [make_candidate(0, seed) for seed in range(8, 11)]
+
+    write_pool(str(pool_dir), low=low, medium=medium, blank=blank)
+
+    manager = DecoyManager(pool_dir=str(pool_dir))
+    manager.load_pool(import_json=True)
+
+    selected = manager.select_hashes_for_wallet(
+        bytes(range(32)),
+        ("sv.electrumr.sv", 50002, "SSL"),
+        4,
+    )
+
+    selected_candidates = {
+        candidate["script_hash"]: candidate
+        for candidate in manager.candidates
+    }
+
+    assert sum(
+        1 <= selected_candidates[h]["history_count"] <= 2
+        for h in selected
+    ) == 2
+    assert sum(
+        3 <= selected_candidates[h]["history_count"] <= 10
+        for h in selected
+    ) == 1
+    assert sum(
+        selected_candidates[h]["history_source"] == "local-random"
+        for h in selected
+    ) == 1

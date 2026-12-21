@@ -1252,23 +1252,16 @@ class SVSession(RPCSession):
             if script_hash not in wallet_hashes
         ]
 
-        for index, script_hash in enumerate(decoy_hashes):
-            self._decoy_hashes.add(script_hash)
+        self._decoy_hashes.update(decoy_hashes)
 
-            try:
-                await self.send_request(
-                    SCRIPTHASH_SUBSCRIBE, [script_hash]
-                )
+        failed_hashes = await self._subscribe_to_script_hashes(decoy_hashes)
 
-            except (TaskTimeout, RPCError) as e:
-                self.logger.warning(
-                    f'failed to subscribe to decoy script hash '
-                    f'{script_hash}: {e}'
-                )
-
-            if index < len(decoy_hashes) - 1:
-                await sleep(0.5)
-
+        if failed_hashes:
+            self.logger.warning(
+                f'{len(failed_hashes)} of {len(decoy_hashes)} '
+                f'decoy subscriptions failed'
+            )
+        return failed_hashes
 
     async def _unsubscribe_from_script_hash(self, script_hash: str) -> bool:
         return await self.send_request(SCRIPTHASH_UNSUBSCRIBE, [script_hash])
@@ -1774,15 +1767,16 @@ class SVSession(RPCSession):
         self._network._on_status_queue.put_nowait(item)
 
 
+    async def _subscribe_to_script_hashes(
+            self, script_hashes, on_success=None):
+        """Subscribe to script hashes using progressive batch fallback.
 
-    async def subscribe_to_triples(self, account: 'AbstractAccount', triples) -> None:
-        '''Subscribe to script hashes using progressive batch fallback.'''
+        Returns hashes that could not be subscribed, even after individual
+        retries. Successful subscriptions are passed through the normal
+        notification handler.
+        """
+        batch_sizes = (500, 400, 300, 250, 100, 50, 10)
 
-        batch_sizes = (
-            500, 400, 300, 250, 100, 50, 10
-        )
-
-        # Remember the effective batch size for this session.
         starting_batch_size = getattr(
             self, '_subscription_batch_size', batch_sizes[0]
         )
@@ -1791,45 +1785,26 @@ class SVSession(RPCSession):
             starting_index = batch_sizes.index(starting_batch_size)
         except ValueError:
             starting_index = len(batch_sizes)
+
         self.logger.info(
             f'starting subscription batches at '
             f'{starting_batch_size} requests'
         )
+
         max_rate_limit_retries = 3
-
-        triples = list(triples)
-
-        self._handlers[SCRIPTHASH_SUBSCRIBE] = self._on_queue_status_changed
-
-        if account not in self._subs_by_account:
-            self._subs_by_account[account] = []
-
-        subs = self._subs_by_account[account]
-
-        # Register all subscriptions before sending requests.
-        for keyinstance_id, script_type, script_hash in triples:
-            subs.append(script_hash)
-            self._keyinstance_map[script_hash] = keyinstance_id, script_type
-
-        account.request_count += len(triples)
-        account._wallet.progress_event.set()
-
-        async def mark_response():
-            account.response_count += 1
-            account._wallet.progress_event.set()
+        pending = list(script_hashes)
 
         async def process_chunk(chunk):
-            '''Attempt a batch and return subscriptions still needing retry.'''
-
-            pending = list(chunk)
+            """Attempt a batch and return hashes still needing retry."""
+            pending_hashes = list(chunk)
             rate_limit_retries = 0
 
-            while pending:
+            while pending_hashes:
                 await self._network._wait_for_rate_limit()
 
                 try:
                     async with self.send_batch() as batch:
-                        for keyinstance_id, script_type, script_hash in pending:
+                        for script_hash in pending_hashes:
                             batch.add_request(
                                 SCRIPTHASH_SUBSCRIBE, [script_hash]
                             )
@@ -1853,68 +1828,63 @@ class SVSession(RPCSession):
 
                     self.logger.warning(
                         f'subscription batch failed '
-                        f'({len(pending)} requests): {e}'
+                        f'({len(pending_hashes)} requests): {e}'
                     )
-                    return pending
+                    return pending_hashes
 
-                if len(results) != len(pending):
+                if len(results) != len(pending_hashes):
                     self.logger.warning(
                         f'subscription batch returned {len(results)} results '
-                        f'for {len(pending)} requests'
+                        f'for {len(pending_hashes)} requests'
                     )
-                    return pending
+                    return pending_hashes
 
-                failed_items = []
-                rate_limited_items = []
+                failed_hashes = []
+                rate_limited_hashes = []
 
-                for item, result in zip(pending, results):
-                    keyinstance_id, script_type, script_hash = item
-
+                for script_hash, result in zip(pending_hashes, results):
                     if isinstance(result, Exception):
                         if "rate limit exceeded" in str(result).lower():
-                            rate_limited_items.append(item)
+                            rate_limited_hashes.append(script_hash)
                         else:
-                            failed_items.append(item)
-
+                            failed_hashes.append(script_hash)
                         continue
 
                     await self._on_queue_status_changed(script_hash, result)
-                    await mark_response()
 
-                if not rate_limited_items:
-                    return failed_items
+                    if on_success is not None:
+                        await on_success()
+
+                if not rate_limited_hashes:
+                    return failed_hashes
 
                 self._network._record_rate_limit(self)
 
                 if rate_limit_retries >= max_rate_limit_retries:
                     self.logger.warning(
-                        f'{len(rate_limited_items)} subscriptions remained '
+                        f'{len(rate_limited_hashes)} subscriptions remained '
                         f'rate-limited after {max_rate_limit_retries} retries'
                     )
-                    return failed_items + rate_limited_items
+                    return failed_hashes + rate_limited_hashes
 
                 rate_limit_retries += 1
 
                 self.logger.warning(
-                    f'{len(rate_limited_items)} subscriptions were '
+                    f'{len(rate_limited_hashes)} subscriptions were '
                     f'rate-limited; retrying after cooldown '
                     f'({rate_limit_retries}/{max_rate_limit_retries})'
                 )
 
-                pending = rate_limited_items
+                pending_hashes = rate_limited_hashes
 
             return []
 
-        # Progressively reduce batch size after the first failed chunk.
-        pending = triples
         last_attempted_batch_size = None
 
         for batch_size in batch_sizes[starting_index:]:
             if not pending:
                 break
 
-            # Skip sizes that would still send the entire remaining
-            # workload as one unchanged batch.
             if (last_attempted_batch_size is not None and
                     batch_size >= len(pending)):
                 continue
@@ -1928,24 +1898,20 @@ class SVSession(RPCSession):
 
             for start in range(0, len(pending), batch_size):
                 chunk = pending[start:start + batch_size]
-                failed_items = await process_chunk(chunk)
+                failed_hashes = await process_chunk(chunk)
 
-                if failed_items:
-                    # Retain failed subscriptions and all chunks not
-                    # attempted at this batch size.
-                    remaining.extend(failed_items)
+                if failed_hashes:
+                    remaining.extend(failed_hashes)
                     remaining.extend(pending[start + batch_size:])
                     break
 
             if not remaining:
-                # This batch size successfully processed all pending items.
                 self._subscription_batch_size = batch_size
                 pending = []
                 break
 
             pending = remaining
             last_attempted_batch_size = batch_size
-
 
         # Final fallback: individual subscriptions.
         if pending:
@@ -1954,42 +1920,81 @@ class SVSession(RPCSession):
                 f'{len(pending)} subscriptions'
             )
 
-            failed_count = 0
+            failed_hashes = []
 
-            for keyinstance_id, script_type, script_hash in pending:
+            for script_hash in pending:
                 succeeded = await self._subscribe_to_script_hash(script_hash)
 
                 if succeeded:
-                    await mark_response()
+                    if on_success is not None:
+                        await on_success()
                 else:
-                    failed_count += 1
+                    failed_hashes.append(script_hash)
                     self.logger.error(
                         f'could not subscribe to script hash {script_hash}'
                     )
 
-            if failed_count:
-                reason = (
-                    f'subscription setup incomplete: {failed_count} of '
-                    f'{len(pending)} individual subscriptions failed'
-                )
-                self.logger.error(reason)
+            if not failed_hashes:
+                self._subscription_batch_size = 1
 
-                # Do not continue with an incomplete subscription set.
-                # The account monitor will reconnect and retry active keys.
-                raise DisconnectSessionError(reason)
+            return failed_hashes
 
-            self._subscription_batch_size = 1
+        return []
 
-            self.logger.info(
-                f'all {len(triples)} script hash subscriptions '
-                f'were acknowledged'
+
+
+    async def subscribe_to_triples(self, account: 'AbstractAccount', triples) -> None:
+        '''Subscribe to script hashes using progressive batch fallback.'''
+
+        triples = list(triples)
+
+        self._handlers[SCRIPTHASH_SUBSCRIBE] = self._on_queue_status_changed
+
+        if account not in self._subs_by_account:
+            self._subs_by_account[account] = []
+
+        subs = self._subs_by_account[account]
+
+        # Register all subscriptions before sending requests.
+        for keyinstance_id, script_type, script_hash in triples:
+            subs.append(script_hash)
+            self._keyinstance_map[script_hash] = keyinstance_id, script_type
+
+        account.request_count += len(triples)
+        account._wallet.progress_event.set()
+
+        async def mark_response():
+            account.response_count += 1
+            account._wallet.progress_event.set()
+
+        script_hashes = [
+            script_hash
+            for keyinstance_id, script_type, script_hash in triples
+        ]
+
+        failed_hashes = await self._subscribe_to_script_hashes(
+            script_hashes, on_success=mark_response
+        )
+
+        if failed_hashes:
+            reason = (
+                f'subscription setup incomplete: {len(failed_hashes)} of '
+                f'{len(triples)} subscriptions failed'
             )
+            self.logger.error(reason)
 
+            # Do not continue with an incomplete subscription set.
+            # The account monitor will reconnect and retry active keys.
+            raise DisconnectSessionError(reason)
+
+        self.logger.info(
+            f'all {len(triples)} script hash subscriptions '
+            f'were acknowledged'
+        )
 
         assert len(set(subs)) == len(subs), (
             "account subscribed to the same keys twice"
         )
-
 
 
 
@@ -2080,7 +2085,6 @@ class Network(TriggeredCallbacks):
         )
         self.decoy_manager = None
         self.decoy_collector = None
-        self.decoy_hashes = []
 
         if self.decoy_enabled:
             cache_dir = os.path.join(app_state.config.path, "cache")
@@ -2155,6 +2159,8 @@ class Network(TriggeredCallbacks):
         self.stop_network_event = app_state.async_.event()
         self.shutdown_complete_event = app_state.async_.event()
         self.decoy_hashes_ready_event = app_state.async_.event()
+        self.decoy_wallets_changed_event = app_state.async_.event()
+        self._active_wallets = {}
 
         # --- Jobs ---
         self.account_jobs = app_state.async_.queue()
@@ -2288,22 +2294,34 @@ class Network(TriggeredCallbacks):
             await self._maybe_switch_main_server(SwitchReason.lagging)
 
     async def _monitor_wallets(self, group):
-        tasks = {}
+        tasks = self._active_wallets
+
         while True:
             job, wallet = await self._wallet_jobs.get()
+
             if job == 'add':
                 if wallet not in tasks:
-                    tasks[wallet] = await group.spawn(self._supervise_wallet(wallet))
+                    tasks[wallet] = await group.spawn(
+                        self._supervise_wallet(wallet)
+                    )
+                    if self.decoy_enabled:
+                        self.decoy_wallets_changed_event.set()
+
             elif job == 'remove':
                 if wallet in tasks:
                     tasks.pop(wallet).cancel()
+                    if self.decoy_enabled:
+                        self.decoy_wallets_changed_event.set()
+
             elif job == 'undo_verifications':
                 above_height = wallet
                 for wallet in tasks:
                     wallet.undo_verifications(above_height)
+
             elif job == 'check_verifications':
                 for wallet in tasks:
                     wallet.txs_changed_event.set()
+
             else:
                 logger.error(f'unknown wallet job {job}')
 
@@ -3536,76 +3554,160 @@ class Network(TriggeredCallbacks):
             )
 
 
-
     async def _collect_decoys(self):
-        """Load and top up the local decoy pool before subscribing."""
+        """Prepare a shared candidate pool for per-wallet subscriptions."""
         try:
             # Collect historical candidates before preparing subscriptions.
             await self._collect_historical_decoys()
 
-            self.decoy_hashes = self.decoy_manager.select_hashes(
-                DECOY_SUBSCRIPTION_COUNT
+            # Ensure the in-memory pool includes all persisted candidates.
+            self.decoy_manager.load_pool()
+
+            candidates = self.decoy_manager.candidates
+            local_count = sum(
+                1 for candidate in candidates
+                if candidate["history_source"] == "local-random"
             )
 
-            needed = max(
-                0, DECOY_SUBSCRIPTION_COUNT - len(self.decoy_hashes)
-            )
+            # Maintain at least 20 candidates and at least one local blank.
+            needed = max(0, DECOY_SUBSCRIPTION_COUNT - len(candidates))
+
+            if local_count == 0:
+                needed = max(needed, 1)
 
             if needed:
                 added = self.decoy_collector.collect_blank(needed)
                 self.logger.info(
-                    "Added %d local blank decoys to the pool", added
-                )
-
-                self.decoy_hashes = self.decoy_manager.select_hashes(
-                    DECOY_SUBSCRIPTION_COUNT
+                    "Added %d local blank decoys to the pool",
+                    added,
                 )
 
             self.logger.info(
-                "Prepared %d decoy hashes for subscription",
-                len(self.decoy_hashes),
+                "Decoy candidate pool ready: %d total, %d historical, "
+                "%d local",
+                len(self.decoy_manager.candidates),
+                len(self.decoy_manager.candidates) - sum(
+                    1 for candidate in self.decoy_manager.candidates
+                    if candidate["history_source"] == "local-random"
+                ),
+                sum(
+                    1 for candidate in self.decoy_manager.candidates
+                    if candidate["history_source"] == "local-random"
+                ),
             )
+
         except Exception:
             self.logger.exception("Failed to prepare decoy subscriptions")
+
         finally:
             self.decoy_hashes_ready_event.set()
 
 
     async def _monitor_decoy_subscriptions(self):
-        """Maintain decoy subscriptions on each main server session."""
+        """Maintain decoy subscriptions for active wallets on the main session."""
         await self.decoy_hashes_ready_event.wait()
-
-        if not self.decoy_hashes:
-            self.logger.warning(
-                "No decoy hashes available; skipping decoy subscriptions"
-            )
-            return
 
         while True:
             session = await self._main_session()
+            subscribed_hashes = set()
 
-            self.logger.info(
-                "Subscribing %d decoy scripts on main server session",
-                len(self.decoy_hashes),
-            )
+            while True:
+                # Clear before taking the snapshot. If the wallet set changes
+                # during preparation or subscription, the event remains set.
+                self.decoy_wallets_changed_event.clear()
 
-            try:
-                await session.subscribe_to_decoys(self.decoy_hashes)
-            except (TaskTimeout, RPCError) as e:
-                self.logger.warning(
-                    "Decoy subscription setup failed: %s", e
+                server_identity = (
+                    session.server.host,
+                    session.server.port,
+                    session.server.protocol,
                 )
 
-            await session._closed_event.wait()
+                all_hashes = []
+
+                for wallet in list(self._active_wallets):
+                    try:
+                        secret = wallet.get_decoy_subscription_secret()
+                        wallet_hashes = (
+                            self.decoy_manager.select_hashes_for_wallet(
+                                secret,
+                                server_identity,
+                                DECOY_SUBSCRIPTION_COUNT,
+                            )
+                        )
+                        all_hashes.extend(wallet_hashes)
+                    except Exception:
+                        self.logger.exception(
+                            "Failed to select decoys for wallet"
+                        )
+
+                desired_hashes = list(dict.fromkeys(all_hashes))
+                new_hashes = [
+                    script_hash for script_hash in desired_hashes
+                    if script_hash not in subscribed_hashes
+                ]
+
+                if new_hashes:
+                    self.logger.info(
+                        "Subscribing %d additional decoy scripts "
+                        "for %d active wallets",
+                        len(new_hashes),
+                        len(self._active_wallets),
+                    )
+
+                    try:
+                        failed_hashes = await session.subscribe_to_decoys(
+                            new_hashes
+                        )
+                        failed_hashes = set(failed_hashes or [])
+
+                        subscribed_hashes.update(
+                            script_hash for script_hash in new_hashes
+                            if script_hash not in failed_hashes
+                        )
+
+                    except (TaskTimeout, RPCError) as e:
+                        self.logger.warning(
+                            "Decoy subscription setup failed: %s", e
+                        )
+                    except Exception:
+                        self.logger.exception(
+                            "Unexpected error subscribing to decoys"
+                        )
+
+                # Wait for either a wallet-set change or session closure.
+                wallet_change_task = asyncio.create_task(
+                    self.decoy_wallets_changed_event.wait()
+                )
+                session_closed_task = asyncio.create_task(
+                    session._closed_event.wait()
+                )
+
+                try:
+                    done, pending = await asyncio.wait(
+                        (wallet_change_task, session_closed_task),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (wallet_change_task, session_closed_task):
+                        if not task.done():
+                            task.cancel()
+
+                    await asyncio.gather(
+                        wallet_change_task,
+                        session_closed_task,
+                        return_exceptions=True,
+                    )
+
+                if session_closed_task in done:
+                    break
 
             while session in self.sessions:
                 await sleep(0.1)
 
             self.logger.info(
-                "Main session closed; decoy subscriptions will be restored "
-                "on the next connection"
+                "Main session closed; decoy subscriptions will be "
+                "restored on the next connection"
             )
-
 
     async def _main_session(self):
         while True:

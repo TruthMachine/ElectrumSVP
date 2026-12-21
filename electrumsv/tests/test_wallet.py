@@ -81,6 +81,41 @@ def get_categorised_files2(wallet_path: str) -> List[WalletStorageInfo]:
 def tmp_storage(tmpdir):
     return MockStorage()
 
+class TestDecoySubscriptionSecret:
+    def test_generates_and_persists_secret(self, tmp_storage):
+        wallet = Wallet(tmp_storage)
+
+        secret = wallet.get_decoy_subscription_secret()
+
+        assert isinstance(secret, bytes)
+        assert len(secret) == 32
+        assert tmp_storage.get('decoy_subscription_secret') == secret.hex()
+
+    def test_reuses_existing_secret(self, tmp_storage):
+        wallet = Wallet(tmp_storage)
+
+        first_secret = wallet.get_decoy_subscription_secret()
+        stored_value = tmp_storage.get('decoy_subscription_secret')
+
+        second_secret = wallet.get_decoy_subscription_secret()
+
+        assert second_secret == first_secret
+        assert tmp_storage.get('decoy_subscription_secret') == stored_value
+
+    @pytest.mark.parametrize('stored_value', [
+        123,
+        '',
+        'not-hex',
+        '00' * 31,
+        '00' * 33,
+    ])
+    def test_rejects_invalid_stored_secret(self, tmp_storage, stored_value):
+        tmp_storage.put('decoy_subscription_secret', stored_value)
+        wallet = Wallet(tmp_storage)
+
+        with pytest.raises(WalletLoadError):
+            wallet.get_decoy_subscription_secret()
+
 @pytest.fixture(params=[SVMainnet, SVTestnet])
 def network(request):
     network = request.param

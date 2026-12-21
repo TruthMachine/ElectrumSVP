@@ -1,10 +1,10 @@
-
 import hashlib
 import json
 import logging
 import os
 import random
 import sqlite3
+import hmac
 
 logger = logging.getLogger(__name__)
 
@@ -1031,4 +1031,101 @@ class DecoyManager:
         return [
             candidate["script_hash"]
             for candidate in self.select(count)
+        ]
+
+    def select_hashes_for_wallet(self, secret, server_identity, count=10):
+        """Select deterministic decoys for one wallet and server."""
+        if not isinstance(secret, bytes) or len(secret) != 32:
+            raise ValueError("Decoy subscription secret must be 32 bytes")
+
+        if count <= 0:
+            return []
+
+        if not self.candidates:
+            self.load_pool()
+
+        if not self.candidates:
+            return []
+
+        # Encode the server identity unambiguously and consistently.
+        identity_bytes = json.dumps(
+            server_identity,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")
+
+        domain = b"ElectrumSVP decoy subscriptions v1\0"
+        prefix = (
+            domain
+            + len(identity_bytes).to_bytes(4, "big")
+            + identity_bytes
+        )
+
+        def rank(candidate):
+            script_hash = bytes.fromhex(candidate["script_hash"])
+            return hmac.new(
+                secret,
+                prefix + script_hash,
+                hashlib.sha256,
+            ).digest()
+
+        selected = []
+        selected_hashes = set()
+
+        groups = (
+            ([item for item in self.candidates
+              if 1 <= item["history_count"] <= 2], 2),
+            ([item for item in self.candidates
+              if 3 <= item["history_count"] <= 10], 1),
+            ([item for item in self.candidates
+              if item["history_source"] == "local-random"], 1),
+        )
+
+        for candidates, desired in groups:
+            remaining_slots = count - len(selected)
+            if remaining_slots <= 0:
+                break
+
+            available = [
+                item for item in candidates
+                if item["script_hash"] not in selected_hashes
+            ]
+            chosen = sorted(available, key=rank)[:min(
+                desired, remaining_slots, len(available)
+            )]
+
+            selected.extend(chosen)
+            selected_hashes.update(
+                item["script_hash"] for item in chosen
+            )
+
+        # Prefer additional historical candidates over additional blanks.
+        remaining_historical = [
+            item for item in self.candidates
+            if item["history_source"] == "BananaBlocks"
+            and item["script_hash"] not in selected_hashes
+        ]
+
+        remaining_slots = count - len(selected)
+        chosen = sorted(remaining_historical, key=rank)[:remaining_slots]
+
+        selected.extend(chosen)
+        selected_hashes.update(
+            item["script_hash"] for item in chosen
+        )
+
+        # Use additional local blanks only when historical candidates run out.
+        remaining_blanks = [
+            item for item in self.candidates
+            if item["history_source"] == "local-random"
+            and item["script_hash"] not in selected_hashes
+        ]
+
+        remaining_slots = count - len(selected)
+        chosen = sorted(remaining_blanks, key=rank)[:remaining_slots]
+        selected.extend(chosen)
+
+        return [
+            candidate["script_hash"]
+            for candidate in selected
         ]

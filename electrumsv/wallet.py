@@ -82,6 +82,7 @@ from .wallet_database.sqlite_support import CompletionCallbackType, DatabaseCont
     SynchronousWriter
 
 from aiorpcx import TaskTimeout
+import secrets
 
 
 if TYPE_CHECKING:
@@ -2687,6 +2688,29 @@ class Wallet(TriggeredCallbacks):
 
     def get_storage(self) -> WalletStorage:
         return self._storage
+
+    def get_decoy_subscription_secret(self) -> bytes:
+        """Return the persistent, wallet-specific decoy subscription secret."""
+        storage = self.get_storage()
+        secret_hex = storage.get('decoy_subscription_secret')
+
+        if secret_hex is None:
+            secret = secrets.token_bytes(32)
+            storage.put('decoy_subscription_secret', secret.hex())
+            return secret
+
+        if not isinstance(secret_hex, str):
+            raise WalletLoadError("Invalid decoy subscription secret")
+
+        try:
+            secret = bytes.fromhex(secret_hex)
+        except ValueError:
+            raise WalletLoadError("Invalid decoy subscription secret")
+
+        if len(secret) != 32:
+            raise WalletLoadError("Invalid decoy subscription secret")
+
+        return secret
 
     def get_keystore(self, keystore_id: int) -> KeyStore:
         return self._keystores[keystore_id]
