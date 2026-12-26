@@ -1,6 +1,7 @@
 import os
 import shutil
 import logging
+import hashlib
 from bitcoinx import Headers, Bitcoin, header_hash
 from bitcoinx.errors import MissingHeader
 
@@ -16,6 +17,9 @@ class HeaderNetworkCheckFailed(Exception):
 
 class HeaderChainMismatch(Exception):
     """Raised when the local header does not match the network header."""
+
+class PreloadedHeadersIntegrityError(Exception):
+    """Raised when bundled preloaded headers fail SHA-256 verification."""
 
 class PersistentHeaders:
     """
@@ -211,11 +215,12 @@ class PersistentHeaders:
 
     def _load_or_restore_headers(self, network):
         """Load headers from file, or restore from PRELOADED_HEADERS if missing/corrupt."""
-        if not os.path.exists(self.file_path):
+        if not os.path.exists(self.file_path) or os.path.getsize(self.file_path) == 0:
             logger.info(
-                "No headers file found, copying preloaded headers to %s",
+                "No headers file found, restoring preloaded headers to %s",
                 self.file_path,
             )
+            self._verify_preloaded_headers()
             shutil.copyfile(PRELOADED_HEADERS, self.file_path)
 
         try:
@@ -254,11 +259,15 @@ class PersistentHeaders:
                     )
                     raise
 
-
             with open(self.file_path, "rb") as f:
                 raw = f.read()
 
             self.cursor = self.headers.connect_many(raw)
+
+        except PreloadedHeadersIntegrityError:
+            # A failed bundled-resource integrity check must never
+            # trigger another attempt to restore from that resource.
+            raise
 
         except MissingHeader as e:
             logger.warning(
@@ -277,14 +286,49 @@ class PersistentHeaders:
             )
             self._backup_and_restore(network)
 
+    def _verify_preloaded_headers(self):
+        """Verify the integrity of the bundled preloaded headers."""
+        expected_hash = (
+            "fd2c00b0af8759923d9e0ccefe8858ba3f76063344711d4cc7151fa3064c60f1"
+        )
+
+        hasher = hashlib.sha256()
+
+        try:
+            with open(PRELOADED_HEADERS, "rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+        except OSError as e:
+            raise PreloadedHeadersIntegrityError(
+                f"Could not read bundled preloaded headers: {e}"
+            ) from e
+
+        actual_hash = hasher.hexdigest()
+
+        if actual_hash != expected_hash:
+            raise PreloadedHeadersIntegrityError(
+                "Preloaded headers SHA-256 integrity check failed. "
+                f"Expected {expected_hash}, got {actual_hash}"
+            )
+
+        logger.info("Preloaded headers SHA-256 integrity check passed")
+
     def _restore_from_preloaded(self, network):
-        """Overwrite headers file with PRELOADED_HEADERS and reload."""
+        """Overwrite headers file with verified PRELOADED_HEADERS."""
+        self._verify_preloaded_headers()
+
         shutil.copyfile(PRELOADED_HEADERS, self.file_path)
+
         with open(self.file_path, "rb") as f:
             raw = f.read()
+
         self.headers = Headers(network)
         self.cursor = self.headers.connect_many(raw)
-        logger.info("Restored headers from preloaded file %s", PRELOADED_HEADERS)
+
+        logger.info(
+            "Restored headers from verified preloaded file %s",
+            PRELOADED_HEADERS,
+        )
 
     def _backup_and_restore(self, network):
         """Backup corrupt headers file and restore preloaded headers."""

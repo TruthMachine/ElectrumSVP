@@ -80,8 +80,6 @@ from bitcoinx.headers import deserialized_header, Headers, Header, Chain, Networ
 import logging
 
 
-import shutil
-import sys
 import logging
 from bitcoinx import Bitcoin
 from bitcoinx.errors import MissingHeader
@@ -137,26 +135,6 @@ BROADCAST_TX_MSG_LIST = (
 # 20230522 satoshi.vision.cash is pruned, will not provide correct state for older
 #     transactions.
 BAD_SERVER_HOSTS = { "satoshi.vision.cash" }
-
-
-
-# Determine preloaded headers path
-
-if getattr(sys, 'frozen', False):
-    # Handle both PyInstaller (_MEIPASS) and py2app (__file__ inside bundle)
-    if hasattr(sys, '_MEIPASS'):
-        # PyInstaller / AppImage builds
-        BASE_PATH = os.path.join(sys._MEIPASS, 'usr', 'share')
-    else:
-        # py2app or macOS .app bundle
-        app_path = os.path.abspath(os.path.dirname(sys.executable))
-        BASE_PATH = os.path.join(app_path, 'Resources', 'share')
-else:
-    # Running from source
-    BASE_PATH = os.path.join(os.path.dirname(__file__), 'resources')
-
-PRELOADED_HEADERS = os.path.join(BASE_PATH, 'headersloaded', 'headers')
-
 
 
 
@@ -2102,32 +2080,11 @@ class Network(TriggeredCallbacks):
         TriggeredCallbacks.__init__(self)
 
         # --- Load headers ---
-        #PRELOADED_HEADERS = os.path.join(
-        #    os.path.dirname(__file__), 'resources', 'headersloaded', 'headers'
-        #)
-
         if headers_path:
             headers = self.load_custom_headers(headers_path)
         else:
-            headers_file = app_state.config.file_path('headers')  # .electrum-sv/headers
-            try:
-                # Try reading existing headers
-                app_state.read_headers()
-                headers = app_state.headers
-            except Exception as e:
-                self.logger.warning(f"Failed to read headers file, replacing with preloaded one.")
-
-                # Remove old headers if it exists
-                if os.path.exists(headers_file):
-                    try:
-                        os.remove(headers_file)
-                    except Exception as e2:
-                        self.logger.warning(f"Could not delete old headers file: {e2}")
-                # Copy preloaded headers
-                shutil.copyfile(PRELOADED_HEADERS, headers_file)
-                # Retry reading
-                app_state.read_headers()
-                headers = app_state.headers
+            app_state.read_headers()
+            headers = app_state.headers
 
         # Initialize the network tip from local headers
         try:
@@ -2177,6 +2134,7 @@ class Network(TriggeredCallbacks):
 
         # --- Spawn main network task ---
         self.future = app_state.async_.spawn(self._main_task)
+
     async def request_headers_from_checkpoint(self, session: 'SVSession'):
         """Stub: headers are preloaded, so nothing to request."""
         # Optionally log for debugging
